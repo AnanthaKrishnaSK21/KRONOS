@@ -8,6 +8,7 @@ interface FakeOsc {
   connect: ReturnType<typeof vi.fn>
   start: ReturnType<typeof vi.fn>
   stop: ReturnType<typeof vi.fn>
+  onended: (() => void) | null
 }
 
 interface TestVoice {
@@ -89,6 +90,7 @@ function createFakeAudioContext() {
         connect: vi.fn(),
         start: vi.fn(),
         stop: vi.fn(),
+        onended: null,
       }
       createdOscs.push(osc)
       return osc
@@ -212,5 +214,51 @@ describe('SoundEngine sustained voice release', () => {
     SoundEngine.startSustainedNote('live-kbd-0', 261.63, TEST_PARAMS)
     expect(SoundEngine.getSampleRate()).toBe(48000)
     expect(SoundEngine.getActiveVoiceCount()).toBeGreaterThanOrEqual(1)
+  })
+
+  it('removes scheduled-release voice on onended without deleting a newer same-ID voice', () => {
+    const voices = (SoundEngine as unknown as { voices: Map<string, TestVoice> }).voices
+    SoundEngine.startSustainedNote('loop-0-0', 220, TEST_PARAMS, 1.0)
+    const oldVoice = voices.get('loop-0-0')!
+    SoundEngine.stopSustainedNote('loop-0-0', 1.2)
+
+    // Verify onended is attached and does NOT delete a newer voice sharing the same ID
+    expect(typeof oldVoice.oscs[0].node.onended).toBe('function')
+    SoundEngine.startSustainedNote('loop-0-0', 330, TEST_PARAMS, 1.3)
+    const newVoice = voices.get('loop-0-0')!
+    oldVoice.oscs[0].node.onended?.()
+    expect(voices.get('loop-0-0')).toBe(newVoice)
+
+    // When the newer voice ends, it removes itself cleanly
+    newVoice.oscs[0].node.onended?.()
+    expect(voices.has('loop-0-0')).toBe(false)
+  })
+
+  it('keeps masterGain strictly silent (never schedules 0.0001) when reordering DSP while muted', () => {
+    SoundEngine.startSustainedNote('live-kbd-0', 261.63, TEST_PARAMS) // init context
+    const masterGain = (
+      SoundEngine as unknown as { masterGain: { gain: { setTargetAtTime: ReturnType<typeof vi.fn> } } }
+    ).masterGain
+    SoundEngine.setMuted(true)
+    masterGain.gain.setTargetAtTime.mockClear()
+
+    SoundEngine.setDspChain([
+      { id: 'filter', enabled: true },
+      { id: 'delay', enabled: true },
+      { id: 'chorus', enabled: false },
+      { id: 'bitcrush', enabled: true },
+    ])
+
+    const nonZeroCalls = masterGain.gain.setTargetAtTime.mock.calls.filter(
+      (call) => Number(call[0]) > 0,
+    )
+    expect(nonZeroCalls).toEqual([])
+  })
+
+  it('configures analyser fftSize to 2048', () => {
+    SoundEngine.startSustainedNote('live-kbd-0', 261.63, TEST_PARAMS) // init context
+    const analyser = SoundEngine.getAnalyser()
+    expect(analyser).not.toBeNull()
+    expect(analyser?.fftSize).toBe(2048)
   })
 })

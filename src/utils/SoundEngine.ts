@@ -92,7 +92,7 @@ class SoundEngineClass {
       this.masterGain.gain.value = this.muted ? 0 : 0.72
 
       this.analyser = ctx.createAnalyser()
-      this.analyser.fftSize = 512
+      this.analyser.fftSize = 2048
       this.analyser.smoothingTimeConstant = 0.78
 
       // Build reusable DSP effect nodes
@@ -179,6 +179,12 @@ class SoundEngineClass {
     if (this.rewireTimer !== null && typeof window !== 'undefined' && typeof window.clearTimeout === 'function') {
       window.clearTimeout(this.rewireTimer)
       this.rewireTimer = null
+    }
+
+    // When muted, rewire immediately without touching masterGain (keep strictly 0)
+    if (this.muted) {
+      this.reconnectChain()
+      return
     }
 
     // Short 12ms fade-down before rewiring to prevent audio clicks
@@ -741,7 +747,17 @@ class SoundEngineClass {
       noise.start(now)
     }
 
-    this.voices.set(voiceId, { oscs, env, noise, startTime: now })
+    const voice: SustainedVoice = { oscs, env, noise, startTime: now }
+    // Ensure voice is removed from map when its primary oscillator ends,
+    // without deleting a newer voice that may have reused the same voiceId.
+    if (oscs.length > 0) {
+      oscs[0].node.onended = () => {
+        if (this.voices.get(voiceId) === voice) {
+          this.voices.delete(voiceId)
+        }
+      }
+    }
+    this.voices.set(voiceId, voice)
   }
 
   /** Smoothly releases and disposes a sustained voice (or cancels a future scheduled one) */

@@ -71,9 +71,9 @@ export function HeroConsole({
     let raf = 0
     let phase = 0
     let meterTick = 0
-    const timeData = new Uint8Array(256)
-    const freqData = new Uint8Array(256)
-    const rmsBuf = new Float32Array(new ArrayBuffer(256 * 4))
+    let timeData = new Uint8Array(1024)
+    let freqData = new Uint8Array(1024)
+    let rmsBuf = new Float32Array(new ArrayBuffer(1024 * 4))
 
     const getAccentHex = () => {
       if (accent === 'cyan') return '#00F0FF'
@@ -108,6 +108,13 @@ export function HeroConsole({
       let rawRms = 0
 
       if (analyser) {
+        if (freqData.length !== analyser.frequencyBinCount) {
+          freqData = new Uint8Array(analyser.frequencyBinCount)
+        }
+        if (timeData.length !== analyser.fftSize) {
+          timeData = new Uint8Array(analyser.fftSize)
+          rmsBuf = new Float32Array(new ArrayBuffer(analyser.fftSize * 4))
+        }
         rawRms = SoundEngine.getMeterLevel(rmsBuf)
         analyser.getByteTimeDomainData(timeData)
         analyser.getByteFrequencyData(freqData)
@@ -190,16 +197,26 @@ export function HeroConsole({
         const cutoffNorm = params.cutoff / 100
 
         for (let i = 0; i < bars; i++) {
-          const t = i / (bars - 1)
-          // Logarithmic bin mapping so bass gets generous resolution
-          const bin = Math.min(freqData.length - 1, Math.floor(Math.pow(t, 2.0) * (freqData.length * 0.72)))
+          const t0 = i / bars
+          const t1 = (i + 1) / bars
+          // Logarithmic band mapping across analyser.frequencyBinCount (1024 bins at fftSize=2048)
+          const minBin = 1
+          const maxBin = Math.max(minBin + 1, Math.floor(freqData.length * 0.78))
+          const lo = Math.min(freqData.length - 1, Math.floor(minBin * Math.pow(maxBin / minBin, t0)))
+          const hi = Math.min(
+            freqData.length - 1,
+            Math.max(lo + 1, Math.floor(minBin * Math.pow(maxBin / minBin, t1))),
+          )
           let mag = 0
           if (hasLiveSignal) {
-            mag = freqData[bin] / 255
+            let sum = 0
+            const count = hi - lo + 1
+            for (let b = lo; b <= hi; b++) sum += freqData[b]
+            mag = sum / count / 255
           } else {
             // Synthesized preview spectrum reflecting filter cutoff & resonance
-            const slope = t <= cutoffNorm ? 0.65 - t * 0.25 : Math.max(0.04, 0.55 * Math.exp(-(t - cutoffNorm) * 7))
-            const peakBump = Math.exp(-Math.pow((t - cutoffNorm) * 10, 2)) * (params.resonance / 100) * 0.45
+            const slope = t0 <= cutoffNorm ? 0.65 - t0 * 0.25 : Math.max(0.04, 0.55 * Math.exp(-(t0 - cutoffNorm) * 7))
+            const peakBump = Math.exp(-Math.pow((t0 - cutoffNorm) * 10, 2)) * (params.resonance / 100) * 0.45
             const flutter = 0.06 * Math.sin(phase * 1.8 + i * 0.55)
             mag = Math.max(0.04, Math.min(1, slope + peakBump + flutter))
           }
