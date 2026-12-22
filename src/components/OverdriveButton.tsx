@@ -17,6 +17,12 @@ export function OverdriveButton({ overdrive, onTriggerOverdrive }: OverdriveButt
   const [burstKey, setBurstKey] = useState(0)
   const timerRef = useRef<number | null>(null)
   const tickRef = useRef(0)
+  const chargeRef = useRef(0)
+  const overdriveRef = useRef(overdrive)
+
+  useEffect(() => {
+    overdriveRef.current = overdrive
+  }, [overdrive])
 
   const clearTimer = useCallback(() => {
     if (timerRef.current !== null) {
@@ -31,30 +37,34 @@ export function OverdriveButton({ overdrive, onTriggerOverdrive }: OverdriveButt
     if (!coverOpen) return
     setHolding(true)
     tickRef.current = 0
+    chargeRef.current = 0
+    setCharge(0)
     clearTimer()
     timerRef.current = window.setInterval(() => {
-      setCharge((prev) => {
-        const next = Math.min(100, prev + 4)
-        tickRef.current += 1
-        if (tickRef.current % 3 === 0) {
-          SoundEngine.playChargeTick(next / 100)
-        }
-        if (next >= 100) {
-          clearTimer()
-          setHolding(false)
-          setBurstKey((k) => k + 1)
-          SoundEngine.playOverdriveBurst()
-          onTriggerOverdrive(!overdrive)
-          return 0
-        }
-        return next
-      })
+      const next = Math.min(100, chargeRef.current + 4)
+      chargeRef.current = next
+      tickRef.current += 1
+      if (tickRef.current % 3 === 0) {
+        SoundEngine.playChargeTick(next / 100)
+      }
+      if (next >= 100) {
+        clearTimer()
+        chargeRef.current = 0
+        setCharge(0)
+        setHolding(false)
+        setBurstKey((k) => k + 1)
+        SoundEngine.playOverdriveBurst()
+        onTriggerOverdrive(!overdriveRef.current)
+      } else {
+        setCharge(next)
+      }
     }, 35)
   }
 
   const endHold = () => {
     setHolding(false)
     clearTimer()
+    chargeRef.current = 0
     setCharge(0)
   }
 

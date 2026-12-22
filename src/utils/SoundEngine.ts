@@ -603,6 +603,15 @@ class SoundEngineClass {
     }
   }
 
+  /** Stops only sustained voices whose ID begins with the given prefix */
+  public stopVoicesByPrefix(prefix: string): void {
+    for (const id of Array.from(this.voices.keys())) {
+      if (id.startsWith(prefix)) {
+        this.stopSustainedNote(id)
+      }
+    }
+  }
+
   /** Stops all currently held sustained voices */
   public stopAllSustainedNotes(): void {
     for (const id of Array.from(this.voices.keys())) {

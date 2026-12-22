@@ -119,6 +119,8 @@ export function App() {
 
   const paramsRef = useRef(params)
   const gridRef = useRef(grid)
+  const historyRef = useRef(history)
+  const mutedRef = useRef(muted)
   useEffect(() => {
     paramsRef.current = params
     SoundEngine.syncParams(params)
@@ -126,6 +128,12 @@ export function App() {
   useEffect(() => {
     gridRef.current = grid
   }, [grid])
+  useEffect(() => {
+    historyRef.current = history
+  }, [history])
+  useEffect(() => {
+    mutedRef.current = muted
+  }, [muted])
 
   // Sync live DSP signal chain whenever modules are reordered or bypassed
   useEffect(() => {
@@ -215,14 +223,13 @@ export function App() {
   }, [pushHistory])
 
   const undoPatch = useCallback(() => {
-    setHistory((prev) => {
-      if (prev.length === 0) return prev
-      const last = prev[prev.length - 1]
-      setParams(last)
-      SoundEngine.playClick(0.88, 0.08)
-      setStatusLog('UNDO // PREVIOUS PATCH RESTORED')
-      return prev.slice(0, -1)
-    })
+    const prev = historyRef.current
+    if (prev.length === 0) return
+    const last = prev[prev.length - 1]
+    setHistory(prev.slice(0, -1))
+    setParams(last)
+    SoundEngine.playClick(0.88, 0.08)
+    setStatusLog('UNDO // PREVIOUS PATCH RESTORED')
   }, [])
 
   const exportPatch = useCallback(() => {
@@ -257,13 +264,12 @@ export function App() {
   }, [pushHistory])
 
   const toggleMute = useCallback(() => {
-    setMuted((prev) => {
-      const next = !prev
-      SoundEngine.setMuted(next)
-      if (!next) SoundEngine.playToggle(true)
-      setStatusLog(next ? 'AUDIO OUTPUT MUTED' : 'AUDIO ENGINE ARMED')
-      return next
-    })
+    const next = !mutedRef.current
+    mutedRef.current = next
+    setMuted(next)
+    SoundEngine.setMuted(next)
+    if (!next) SoundEngine.playToggle(true)
+    setStatusLog(next ? 'AUDIO OUTPUT MUTED' : 'AUDIO ENGINE ARMED')
   }, [])
 
   // Global console shortcuts (Space, C, M, X, R, ?)

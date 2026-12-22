@@ -134,7 +134,7 @@ export function SynthKeyboard({ params, onNotePlay }: SynthKeyboardProps) {
       cancelAnimationFrame(progressRafRef.current)
       progressRafRef.current = 0
     }
-    SoundEngine.stopAllSustainedNotes()
+    SoundEngine.stopVoicesByPrefix('loop-')
     setLoopSemis([])
     setLoopProgress(0)
     setIsLooping(false)
@@ -231,12 +231,12 @@ export function SynthKeyboard({ params, onNotePlay }: SynthKeyboardProps) {
       loopTimersRef.current.forEach((id) => window.clearTimeout(id))
       loopTimersRef.current = []
       if (progressRafRef.current) cancelAnimationFrame(progressRafRef.current)
-      SoundEngine.stopAllSustainedNotes()
+      SoundEngine.stopVoicesByPrefix('loop-')
       setLoopSemis([])
     }
   }, [isLooping, recordedNotes, loopDurationMs])
 
-  // Global pointer release cleanup so sliding off the keybed never leaves a stuck note
+  // Global pointer release & tab-switch/blur cleanup so keys never get stuck
   useEffect(() => {
     const releasePointer = () => {
       if (pointerDownRef.current) {
@@ -247,11 +247,34 @@ export function SynthKeyboard({ params, onNotePlay }: SynthKeyboardProps) {
         }
       }
     }
+
+    const releaseAllLive = () => {
+      releasePointer()
+      SoundEngine.stopVoicesByPrefix('live-')
+      if (isRecordingRef.current && recOpenMapRef.current.size > 0) {
+        const nowRel = performance.now() - recStartRef.current
+        recOpenMapRef.current.forEach((open) => {
+          open.endMs = Math.max(open.startMs + 60, nowRel)
+          recNotesRef.current.push({ ...open })
+        })
+        recOpenMapRef.current.clear()
+      }
+      setLiveSemis([])
+    }
+
+    const onVisibilityChange = () => {
+      if (document.hidden) releaseAllLive()
+    }
+
     window.addEventListener('pointerup', releasePointer)
     window.addEventListener('pointercancel', releasePointer)
+    window.addEventListener('blur', releaseAllLive)
+    document.addEventListener('visibilitychange', onVisibilityChange)
     return () => {
       window.removeEventListener('pointerup', releasePointer)
       window.removeEventListener('pointercancel', releasePointer)
+      window.removeEventListener('blur', releaseAllLive)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
     }
   }, [stopLiveNote])
 
