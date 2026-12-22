@@ -31,6 +31,7 @@ const INITIAL_PARAMS: SynthParams = {
   noise: 14,
   reverb: 42,
   overdrive: false,
+  analogDrift: true,
 }
 
 const PRESETS: PatchPreset[] = [
@@ -89,7 +90,6 @@ const INITIAL_MODULES: DspModule[] = [
   { id: 'chorus', code: 'FX-02', name: 'CHORUS', param: 'STEREO 0.45HZ', enabled: true },
   { id: 'delay', code: 'FX-03', name: 'TAPE DELAY', param: '280MS // 34% FB', enabled: true },
   { id: 'filter', code: 'FX-04', name: 'LP FILTER', param: 'LADDER LPF', enabled: true },
-  { id: 'limiter', code: 'FX-05', name: 'LIMITER', param: '-3.0 DB CEIL', enabled: true },
 ]
 
 const INITIAL_GRID: SequencerGrid = {
@@ -128,6 +128,9 @@ export function App() {
     paramsRef.current = params
     SoundEngine.syncParams(params)
   }, [params])
+  useEffect(() => {
+    SoundEngine.setPitchBend(pitchBend)
+  }, [pitchBend])
   useEffect(() => {
     gridRef.current = grid
   }, [grid])
@@ -681,7 +684,7 @@ export function App() {
               <ChannelFader label="OSC B" value={params.oscB} onChange={(v) => updateParam('oscB', v)} />
               <ChannelFader label="SUB" value={params.sub} onChange={(v) => updateParam('sub', v)} />
               <ChannelFader label="NOISE" value={params.noise} onChange={(v) => updateParam('noise', v)} />
-              <ChannelFader label="VERB" value={params.reverb} onChange={(v) => updateParam('reverb', v)} />
+              <ChannelFader label="ECHO" value={params.reverb} onChange={(v) => updateParam('reverb', v)} />
               <ChannelFader
                 label="BEND"
                 value={pitchBend}
@@ -703,6 +706,7 @@ export function App() {
                 checked={analogDrift}
                 onChange={(v) => {
                   setAnalogDrift(v)
+                  updateParam('analogDrift', v)
                   setStatusLog(v ? 'ANALOG DRIFT ENGAGED' : 'CRYSTAL LOCKED')
                 }}
               />

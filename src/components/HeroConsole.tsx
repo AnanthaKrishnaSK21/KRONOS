@@ -27,6 +27,8 @@ export function HeroConsole({
   const [displayMode, setDisplayMode] = useState<DisplayMode>('scope')
   const [vuLevel, setVuLevel] = useState(0)
   const [vuPeak, setVuPeak] = useState(0)
+  const [activeVoices, setActiveVoices] = useState(0)
+  const [sampleRate, setSampleRate] = useState<number | null>(null)
   const vuRef = useRef({ level: 0, peak: 0, holdFrames: 0 })
 
   const rxRaw = useMotionValue(0)
@@ -136,6 +138,9 @@ export function HeroConsole({
       if (meterTick % 3 === 0) {
         setVuLevel(st.level)
         setVuPeak(st.peak)
+        setActiveVoices(SoundEngine.getActiveVoiceCount())
+        const sr = SoundEngine.getSampleRate()
+        if (sr !== null) setSampleRate(sr)
       }
 
       if (displayMode === 'scope') {
@@ -295,7 +300,7 @@ export function HeroConsole({
               <span className="text-[var(--accent)] tabular-nums">
                 {Math.round(140 + Math.pow(params.cutoff / 100, 2.2) * 8200)} HZ
               </span>
-              <span>48KHZ / 24B</span>
+              <span>{sampleRate ? `${(sampleRate / 1000).toFixed(1)}KHZ` : 'IDLE'}</span>
             </div>
 
             <canvas
@@ -358,10 +363,10 @@ export function HeroConsole({
             </div>
           </div>
           <div className="hw-well rounded-md px-3 py-2">
-            <div className="engraved-label text-[8px] text-[#6d7584]">CPU LOAD</div>
+            <div className="engraved-label text-[8px] text-[#6d7584]">VOICES</div>
             <div className="font-mono text-sm font-semibold tabular-nums text-[#eef0f4]">
-              {(12.4 + (playing ? 8.2 : 0) + params.reverb * 0.09).toFixed(1)}
-              <span className="text-[9px] text-[var(--accent)]">%</span>
+              {activeVoices.toString().padStart(2, '0')}
+              <span className="ml-1 text-[9px] text-[var(--accent)]">ACT</span>
             </div>
           </div>
         </div>

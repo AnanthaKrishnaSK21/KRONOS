@@ -4,10 +4,15 @@ import { SoundEngine, type SynthParams } from './SoundEngine'
 interface FakeOsc {
   type: string
   frequency: { value: number; setValueAtTime: () => void; exponentialRampToValueAtTime: () => void }
-  detune: { value: number }
+  detune: { value: number; setTargetAtTime: ReturnType<typeof vi.fn> }
   connect: ReturnType<typeof vi.fn>
   start: ReturnType<typeof vi.fn>
   stop: ReturnType<typeof vi.fn>
+}
+
+interface TestVoice {
+  oscs: Array<{ node: FakeOsc; baseDetune: number }>
+  startTime: number
 }
 
 const TEST_PARAMS: SynthParams = {
@@ -80,7 +85,7 @@ function createFakeAudioContext() {
       const osc: FakeOsc = {
         type: 'sine',
         frequency: makeParam(),
-        detune: { value: 0 },
+        detune: { value: 0, setTargetAtTime: vi.fn() },
         connect: vi.fn(),
         start: vi.fn(),
         stop: vi.fn(),
@@ -111,7 +116,7 @@ describe('SoundEngine sustained voice release', () => {
     SoundEngine.startSustainedNote('live-kbd-0', 261.63, TEST_PARAMS)
     SoundEngine.startSustainedNote('loop-0-4', 329.63, TEST_PARAMS)
 
-    const voices = (SoundEngine as unknown as { voices: Map<string, { oscs: FakeOsc[] }> }).voices
+    const voices = (SoundEngine as unknown as { voices: Map<string, TestVoice> }).voices
     const liveVoice = voices.get('live-kbd-0')!
     const loopVoice = voices.get('loop-0-4')!
 
@@ -121,15 +126,15 @@ describe('SoundEngine sustained voice release', () => {
 
     expect(voices.has('live-kbd-0')).toBe(true)
     expect(voices.has('loop-0-4')).toBe(false)
-    expect(loopVoice.oscs.every((o) => o.stop.mock.calls.length === 1)).toBe(true)
-    expect(liveVoice.oscs.every((o) => o.stop.mock.calls.length === 0)).toBe(true)
+    expect(loopVoice.oscs.every((o) => o.node.stop.mock.calls.length === 1)).toBe(true)
+    expect(liveVoice.oscs.every((o) => o.node.stop.mock.calls.length === 0)).toBe(true)
   })
 
   it('stopVoicesByPrefix("live-") stops live held keys without cutting loop-* voices', () => {
     SoundEngine.startSustainedNote('live-pointer-2', 293.66, TEST_PARAMS)
     SoundEngine.startSustainedNote('loop-1-7', 392.0, TEST_PARAMS)
 
-    const voices = (SoundEngine as unknown as { voices: Map<string, { oscs: FakeOsc[] }> }).voices
+    const voices = (SoundEngine as unknown as { voices: Map<string, TestVoice> }).voices
     const liveVoice = voices.get('live-pointer-2')!
     const loopVoice = voices.get('loop-1-7')!
 
@@ -137,29 +142,29 @@ describe('SoundEngine sustained voice release', () => {
 
     expect(voices.has('live-pointer-2')).toBe(false)
     expect(voices.has('loop-1-7')).toBe(true)
-    expect(liveVoice.oscs.every((o) => o.stop.mock.calls.length === 1)).toBe(true)
-    expect(loopVoice.oscs.every((o) => o.stop.mock.calls.length === 0)).toBe(true)
+    expect(liveVoice.oscs.every((o) => o.node.stop.mock.calls.length === 1)).toBe(true)
+    expect(loopVoice.oscs.every((o) => o.node.stop.mock.calls.length === 0)).toBe(true)
   })
 
   it('stopAllSustainedNotes() and setMuted(true) release all active voices', () => {
     SoundEngine.startSustainedNote('live-kbd-0', 261.63, TEST_PARAMS)
     SoundEngine.startSustainedNote('loop-0-4', 329.63, TEST_PARAMS)
 
-    const voices = (SoundEngine as unknown as { voices: Map<string, { oscs: FakeOsc[] }> }).voices
+    const voices = (SoundEngine as unknown as { voices: Map<string, TestVoice> }).voices
     const allOscs = Array.from(voices.values()).flatMap((v) => v.oscs)
 
     SoundEngine.setMuted(true)
 
     expect(voices.size).toBe(0)
-    expect(allOscs.every((o) => o.stop.mock.calls.length === 1)).toBe(true)
+    expect(allOscs.every((o) => o.node.stop.mock.calls.length === 1)).toBe(true)
   })
 
   it('schedules sustained start/stop times and cancels future loop voices immediately on Stop', () => {
     SoundEngine.startSustainedNote('loop-0-0', 220, TEST_PARAMS, 1.5)
-    const voices = (SoundEngine as unknown as { voices: Map<string, { oscs: FakeOsc[]; startTime: number }> }).voices
+    const voices = (SoundEngine as unknown as { voices: Map<string, TestVoice> }).voices
     const loopVoice = voices.get('loop-0-0')!
     expect(loopVoice.startTime).toBeCloseTo(1.5, 5)
-    expect(loopVoice.oscs.every((o) => o.start.mock.calls[0]?.[0] === 1.5)).toBe(true)
+    expect(loopVoice.oscs.every((o) => o.node.start.mock.calls[0]?.[0] === 1.5)).toBe(true)
 
     // Scheduled future release keeps voice tracked so Stop can cancel it
     SoundEngine.stopSustainedNote('loop-0-0', 1.9)
@@ -168,7 +173,7 @@ describe('SoundEngine sustained voice release', () => {
     // Immediate stop overrides the future schedule
     SoundEngine.stopVoicesByPrefix('loop-')
     expect(voices.has('loop-0-0')).toBe(false)
-    expect(loopVoice.oscs.every((o) => o.stop.mock.calls.length === 2)).toBe(true)
+    expect(loopVoice.oscs.every((o) => o.node.stop.mock.calls.length === 2)).toBe(true)
   })
 
   it('schedules drums with future start time and cancels them on cancelScheduledDrums()', () => {
@@ -181,5 +186,31 @@ describe('SoundEngine sustained voice release', () => {
     SoundEngine.cancelScheduledDrums()
     expect(shots.size).toBe(0)
     expect(shot.nodes[0].stop).toHaveBeenCalledTimes(2)
+  })
+
+  it('applies ±200 cents pitch bend to held and new notes', () => {
+    SoundEngine.setPitchBend(50)
+    SoundEngine.startSustainedNote('live-kbd-0', 261.63, TEST_PARAMS)
+    const voices = (SoundEngine as unknown as { voices: Map<string, TestVoice> }).voices
+    const held = voices.get('live-kbd-0')!
+
+    SoundEngine.setPitchBend(100) // +2 semitones (+200 cents)
+    for (const o of held.oscs) {
+      expect(o.node.detune.setTargetAtTime).toHaveBeenCalledWith(o.baseDetune + 200, expect.any(Number), 0.012)
+    }
+
+    SoundEngine.setPitchBend(0) // -2 semitones (-200 cents)
+    SoundEngine.startSustainedNote('live-kbd-2', 293.66, TEST_PARAMS)
+    const newer = voices.get('live-kbd-2')!
+    for (const o of newer.oscs) {
+      expect(o.node.detune.value).toBeCloseTo(o.baseDetune - 200, 4)
+    }
+    SoundEngine.setPitchBend(50)
+  })
+
+  it('exposes real sample rate and live active voice count', () => {
+    SoundEngine.startSustainedNote('live-kbd-0', 261.63, TEST_PARAMS)
+    expect(SoundEngine.getSampleRate()).toBe(48000)
+    expect(SoundEngine.getActiveVoiceCount()).toBeGreaterThanOrEqual(1)
   })
 })

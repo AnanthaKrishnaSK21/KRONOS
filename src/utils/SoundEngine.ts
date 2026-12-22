@@ -13,8 +13,9 @@ export interface SynthParams {
   oscB: number // 0..100
   sub: number // 0..100
   noise: number // 0..100
-  reverb: number // 0..100
+  reverb: number // 0..100 (ECHO wet mix)
   overdrive: boolean
+  analogDrift?: boolean
 }
 
 export interface DspChainItem {
@@ -22,8 +23,13 @@ export interface DspChainItem {
   enabled: boolean
 }
 
+interface SustainedOsc {
+  node: OscillatorNode
+  baseDetune: number
+}
+
 interface SustainedVoice {
-  oscs: OscillatorNode[]
+  oscs: SustainedOsc[]
   env: GainNode
   noise?: AudioBufferSourceNode
   startTime: number
@@ -40,11 +46,16 @@ class SoundEngineClass {
   private ctx: AudioContext | null = null
   private inputBus: GainNode | null = null
   private masterGain: GainNode | null = null
+  private masterLimiter: DynamicsCompressorNode | null = null
   private analyser: AnalyserNode | null = null
   private muted = false
   private noiseBuffer: AudioBuffer | null = null
   private voices = new Map<string, SustainedVoice>()
   private scheduledOneShots = new Set<ScheduledOneShot>()
+  private dynamicMergeNodes: GainNode[] = []
+  private lastChainKey = ''
+  private rewireTimer: number | null = null
+  private bendCents = 0 // ±200 cents (±2 semitones)
 
   // Persistent FX nodes for dynamic signal chain routing
   private fxFilter: BiquadFilterNode | null = null
@@ -56,14 +67,12 @@ class SoundEngineClass {
   private fxChorusLfo: OscillatorNode | null = null
   private fxChorusDepth: GainNode | null = null
   private fxBitcrush: WaveShaperNode | null = null
-  private fxLimiter: DynamicsCompressorNode | null = null
 
   private activeChain: DspChainItem[] = [
     { id: 'bitcrush', enabled: false },
     { id: 'chorus', enabled: true },
     { id: 'delay', enabled: true },
     { id: 'filter', enabled: true },
-    { id: 'limiter', enabled: true },
   ]
 
   private ensureContext(): AudioContext | null {
@@ -129,17 +138,19 @@ class SoundEngineClass {
       this.fxBitcrush.curve = curve
       this.fxBitcrush.oversample = 'none'
 
-      // Master brickwall limiter
-      this.fxLimiter = ctx.createDynamicsCompressor()
-      this.fxLimiter.threshold.value = -3
-      this.fxLimiter.knee.value = 6
-      this.fxLimiter.ratio.value = 12
-      this.fxLimiter.attack.value = 0.003
-      this.fxLimiter.release.value = 0.14
+      // Fixed safety brickwall limiter placed permanently AFTER masterGain
+      this.masterLimiter = ctx.createDynamicsCompressor()
+      this.masterLimiter.threshold.value = -1.5
+      this.masterLimiter.knee.value = 3
+      this.masterLimiter.ratio.value = 20
+      this.masterLimiter.attack.value = 0.002
+      this.masterLimiter.release.value = 0.12
 
-      this.masterGain.connect(this.analyser)
+      this.masterGain.connect(this.masterLimiter)
+      this.masterLimiter.connect(this.analyser)
       this.analyser.connect(ctx.destination)
 
+      this.lastChainKey = this.computeChainKey(this.activeChain)
       this.reconnectChain()
     }
     if (this.ctx.state === 'suspended') {
@@ -148,10 +159,76 @@ class SoundEngineClass {
     return this.ctx
   }
 
-  /** Rewires the actual Web Audio DSP graph to match the UI dock order */
+  private computeChainKey(chain: DspChainItem[]): string {
+    return chain.map((c) => `${c.id}:${c.enabled ? 1 : 0}`).join('|')
+  }
+
+  /** Rewires the Web Audio DSP graph only when order or bypass changes, with a short gain fade */
   public setDspChain(chain: DspChainItem[]): void {
-    this.activeChain = chain.map((c) => ({ id: c.id, enabled: c.enabled }))
-    if (this.ctx) this.reconnectChain()
+    const nextChain = chain.map((c) => ({ id: c.id, enabled: c.enabled }))
+    const nextKey = this.computeChainKey(nextChain)
+    if (nextKey === this.lastChainKey) return
+    this.activeChain = nextChain
+    this.lastChainKey = nextKey
+    if (!this.ctx || !this.masterGain) return
+
+    const ctx = this.ctx
+    const master = this.masterGain
+    const targetGain = this.muted ? 0 : 0.72
+
+    if (this.rewireTimer !== null && typeof window !== 'undefined' && typeof window.clearTimeout === 'function') {
+      window.clearTimeout(this.rewireTimer)
+      this.rewireTimer = null
+    }
+
+    // Short 12ms fade-down before rewiring to prevent audio clicks
+    const now = ctx.currentTime
+    try {
+      master.gain.cancelScheduledValues(now)
+      master.gain.setTargetAtTime(0.0001, now, 0.004)
+    } catch {
+      // ignore scheduling edge cases
+    }
+
+    const performRewire = () => {
+      this.rewireTimer = null
+      this.reconnectChain()
+      if (!this.ctx || !this.masterGain) return
+      const t = this.ctx.currentTime
+      try {
+        this.masterGain.gain.cancelScheduledValues(t)
+        this.masterGain.gain.setTargetAtTime(this.muted ? 0 : targetGain, t, 0.006)
+      } catch {
+        // ignore scheduling edge cases
+      }
+    }
+
+    if (typeof window !== 'undefined' && typeof window.setTimeout === 'function') {
+      this.rewireTimer = window.setTimeout(performRewire, 14)
+    } else {
+      performRewire()
+    }
+  }
+
+  /** Sets live pitch bend (±2 semitones) for all held and future notes (0..100, 50 = center) */
+  public setPitchBend(value01To100: number): void {
+    const clamped = Math.max(0, Math.min(100, value01To100))
+    this.bendCents = ((clamped - 50) / 50) * 200
+    if (!this.ctx) return
+    const now = this.ctx.currentTime
+    for (const voice of this.voices.values()) {
+      for (const osc of voice.oscs) {
+        try {
+          osc.node.detune.setTargetAtTime(osc.baseDetune + this.bendCents, now, 0.012)
+        } catch {
+          // ignore stopped oscillators
+        }
+      }
+    }
+  }
+
+  private driftOffset(enabled?: boolean): number {
+    return enabled ? (Math.random() * 2 - 1) * 7 : 0
   }
 
   /** Updates live filter cutoff/resonance & delay wet mix from console params */
@@ -167,7 +244,7 @@ class SoundEngineClass {
   private reconnectChain(): void {
     if (!this.ctx || !this.inputBus || !this.masterGain) return
 
-    // Safely disconnect managed routing outputs
+    // Safely disconnect managed dynamic routing nodes only (masterGain -> masterLimiter -> analyser stays fixed)
     try {
       this.inputBus.disconnect()
       this.fxFilter?.disconnect()
@@ -175,10 +252,13 @@ class SoundEngineClass {
       this.fxDelayWet?.disconnect()
       this.fxChorusDelay?.disconnect()
       this.fxBitcrush?.disconnect()
-      this.fxLimiter?.disconnect()
+      for (const m of this.dynamicMergeNodes) {
+        m.disconnect()
+      }
     } catch {
       // ignore unconnected nodes
     }
+    this.dynamicMergeNodes = []
 
     // Re-establish internal delay feedback loop
     if (this.fxDelayBus && this.fxDelay && this.fxDelayFeedback && this.fxDelayWet) {
@@ -188,6 +268,7 @@ class SoundEngineClass {
     let tail: AudioNode = this.inputBus
     const dryMerge = (source: AudioNode, wet: AudioNode) => {
       const merge = this.ctx!.createGain()
+      this.dynamicMergeNodes.push(merge)
       source.connect(merge)
       wet.connect(merge)
       return merge
@@ -200,6 +281,7 @@ class SoundEngineClass {
         tail = this.fxBitcrush
       } else if (mod.id === 'chorus' && this.fxChorusDelay) {
         const merge = this.ctx.createGain()
+        this.dynamicMergeNodes.push(merge)
         tail.connect(merge)
         tail.connect(this.fxChorusDelay)
         this.fxChorusDelay.connect(merge)
@@ -210,9 +292,6 @@ class SoundEngineClass {
       } else if (mod.id === 'filter' && this.fxFilter) {
         tail.connect(this.fxFilter)
         tail = this.fxFilter
-      } else if (mod.id === 'limiter' && this.fxLimiter) {
-        tail.connect(this.fxLimiter)
-        tail = this.fxLimiter
       }
     }
 
@@ -284,6 +363,27 @@ class SoundEngineClass {
       }
     }
     this.scheduledOneShots.clear()
+  }
+
+  /** Returns the active AudioContext sample rate, or null if not yet initialized */
+  public getSampleRate(): number | null {
+    return this.ctx ? this.ctx.sampleRate : null
+  }
+
+  /** Returns live count of active sustained voices + active scheduled one-shots */
+  public getActiveVoiceCount(): number {
+    if (this.ctx) {
+      const now = this.ctx.currentTime
+      for (const s of this.scheduledOneShots) {
+        if (s.endTime < now) this.scheduledOneShots.delete(s)
+      }
+      for (const [id, v] of this.voices.entries()) {
+        if (v.endedAt !== undefined && v.endedAt < now) {
+          this.voices.delete(id)
+        }
+      }
+    }
+    return this.voices.size + this.scheduledOneShots.size
   }
 
   public getAnalyser(): AnalyserNode | null {
@@ -482,7 +582,7 @@ class SoundEngineClass {
       const gA = ctx.createGain()
       oscA.type = 'sawtooth'
       oscA.frequency.value = freq
-      oscA.detune.value = -detuneCents
+      oscA.detune.value = -detuneCents + this.driftOffset(params.analogDrift) + this.bendCents
       gA.gain.value = params.oscA / 120
       oscA.connect(gA)
       gA.connect(bus)
@@ -496,7 +596,7 @@ class SoundEngineClass {
       const gB = ctx.createGain()
       oscB.type = 'square'
       oscB.frequency.value = freq * 1.002
-      oscB.detune.value = detuneCents
+      oscB.detune.value = detuneCents + this.driftOffset(params.analogDrift) + this.bendCents
       gB.gain.value = params.oscB / 160
       oscB.connect(gB)
       gB.connect(bus)
@@ -510,6 +610,7 @@ class SoundEngineClass {
       const gS = ctx.createGain()
       sub.type = 'sine'
       sub.frequency.value = freq * 0.5
+      sub.detune.value = this.driftOffset(params.analogDrift) + this.bendCents
       gS.gain.value = params.sub / 100
       sub.connect(gS)
       gS.connect(bus)
@@ -584,44 +685,48 @@ class SoundEngineClass {
     env.connect(this.inputBus)
 
     const detuneCents = (params.detune / 100) * 28
-    const oscs: OscillatorNode[] = []
+    const oscs: SustainedOsc[] = []
 
     if (params.oscA > 2) {
       const oscA = ctx.createOscillator()
       const gA = ctx.createGain()
+      const baseDetune = -detuneCents + this.driftOffset(params.analogDrift)
       oscA.type = 'sawtooth'
       oscA.frequency.value = freq
-      oscA.detune.value = -detuneCents
+      oscA.detune.value = baseDetune + this.bendCents
       gA.gain.value = params.oscA / 120
       oscA.connect(gA)
       gA.connect(bus)
       oscA.start(now)
-      oscs.push(oscA)
+      oscs.push({ node: oscA, baseDetune })
     }
 
     if (params.oscB > 2) {
       const oscB = ctx.createOscillator()
       const gB = ctx.createGain()
+      const baseDetune = detuneCents + this.driftOffset(params.analogDrift)
       oscB.type = 'square'
       oscB.frequency.value = freq * 1.002
-      oscB.detune.value = detuneCents
+      oscB.detune.value = baseDetune + this.bendCents
       gB.gain.value = params.oscB / 160
       oscB.connect(gB)
       gB.connect(bus)
       oscB.start(now)
-      oscs.push(oscB)
+      oscs.push({ node: oscB, baseDetune })
     }
 
     if (params.sub > 2) {
       const sub = ctx.createOscillator()
       const gS = ctx.createGain()
+      const baseDetune = this.driftOffset(params.analogDrift)
       sub.type = 'sine'
       sub.frequency.value = freq * 0.5
+      sub.detune.value = baseDetune + this.bendCents
       gS.gain.value = params.sub / 100
       sub.connect(gS)
       gS.connect(bus)
       sub.start(now)
-      oscs.push(sub)
+      oscs.push({ node: sub, baseDetune })
     }
 
     let noise: AudioBufferSourceNode | undefined
@@ -664,7 +769,7 @@ class SoundEngineClass {
       const stopAt = ctxNow + release + 0.02
       voice.oscs.forEach((o) => {
         try {
-          o.stop(stopAt)
+          o.node.stop(stopAt)
         } catch {
           // already stopped
         }
@@ -691,7 +796,7 @@ class SoundEngineClass {
     voice.endedAt = stopAt
     voice.oscs.forEach((o) => {
       try {
-        o.stop(stopAt)
+        o.node.stop(stopAt)
       } catch {
         // already stopped
       }
