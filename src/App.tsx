@@ -3,6 +3,7 @@ import { motion } from 'motion/react'
 import Lenis from 'lenis'
 import { Volume2, VolumeX, Layers, Sparkles, RotateCcw, Keyboard, Undo2, Download } from 'lucide-react'
 import { SoundEngine, type SynthParams } from './utils/SoundEngine'
+import { StepSequencerScheduler } from './utils/LookaheadScheduler'
 import { CornerScrews, ModuleHeader } from './components/HardwareChrome'
 import { SPRING_HEAVY, SPRING_MICRO } from './utils/springs'
 import { CustomCursor } from './components/CustomCursor'
@@ -119,8 +120,10 @@ export function App() {
 
   const paramsRef = useRef(params)
   const gridRef = useRef(grid)
+  const bpmRef = useRef(bpm)
   const historyRef = useRef(history)
   const mutedRef = useRef(muted)
+  const schedulerRef = useRef<StepSequencerScheduler | null>(null)
   useEffect(() => {
     paramsRef.current = params
     SoundEngine.syncParams(params)
@@ -128,6 +131,9 @@ export function App() {
   useEffect(() => {
     gridRef.current = grid
   }, [grid])
+  useEffect(() => {
+    bpmRef.current = bpm
+  }, [bpm])
   useEffect(() => {
     historyRef.current = history
   }, [history])
@@ -165,24 +171,48 @@ export function App() {
     }
   }, [])
 
-  // Sequencer clock loop
+  // Lookahead sequencer clock synced to AudioContext.currentTime
   useEffect(() => {
-    if (!playing) return
-    const stepMs = (60 / bpm / 4) * 1000
-    let step = activeStep
-    const id = window.setInterval(() => {
-      step = (step + 1) % 16
-      setActiveStep(step)
-      const g = gridRef.current
-      const p = paramsRef.current
-      if (g.kick[step]) SoundEngine.playDrum('kick', p, step)
-      if (g.snare[step]) SoundEngine.playDrum('snare', p, step)
-      if (g.hat[step]) SoundEngine.playDrum('hat', p, step)
-      if (g.bass[step]) SoundEngine.playDrum('bass', p, step)
-    }, stepMs)
-    return () => window.clearInterval(id)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [playing, bpm])
+    if (!playing) {
+      schedulerRef.current?.stop()
+      schedulerRef.current = null
+      return
+    }
+
+    const scheduler = new StepSequencerScheduler({
+      getTime: () => SoundEngine.getAudioTime(),
+      getBpm: () => bpmRef.current,
+      onScheduleStep: (step, time) => {
+        const g = gridRef.current
+        const p = paramsRef.current
+        if (g.kick[step]) SoundEngine.playDrum('kick', p, step, time)
+        if (g.snare[step]) SoundEngine.playDrum('snare', p, step, time)
+        if (g.hat[step]) SoundEngine.playDrum('hat', p, step, time)
+        if (g.bass[step]) SoundEngine.playDrum('bass', p, step, time)
+      },
+      onCancel: () => {
+        SoundEngine.cancelScheduledDrums()
+      },
+    })
+    schedulerRef.current = scheduler
+    scheduler.start()
+
+    let raf = 0
+    const syncPlayhead = () => {
+      const nextStep = scheduler.consumeVisualStep(SoundEngine.getAudioTime())
+      if (nextStep !== null) {
+        setActiveStep(nextStep)
+      }
+      raf = requestAnimationFrame(syncPlayhead)
+    }
+    raf = requestAnimationFrame(syncPlayhead)
+
+    return () => {
+      cancelAnimationFrame(raf)
+      scheduler.stop()
+      schedulerRef.current = null
+    }
+  }, [playing])
 
   const pushHistory = useCallback((snapshot: SynthParams) => {
     setHistory((prev) => [...prev.slice(-11), snapshot])
@@ -284,6 +314,7 @@ export function App() {
         setPlaying((prev) => {
           const next = !prev
           SoundEngine.playToggle(next)
+          if (next) setActiveStep(0)
           setStatusLog(next ? `SEQUENCER RUNNING // ${bpm} BPM` : 'SEQUENCER HALTED')
           return next
         })
@@ -727,6 +758,7 @@ export function App() {
             onTogglePlay={() => {
               const next = !playing
               SoundEngine.playToggle(next)
+              if (next) setActiveStep(0)
               setPlaying(next)
               setStatusLog(next ? `SEQUENCER RUNNING // ${bpm} BPM` : 'SEQUENCER HALTED')
             }}

@@ -153,4 +153,33 @@ describe('SoundEngine sustained voice release', () => {
     expect(voices.size).toBe(0)
     expect(allOscs.every((o) => o.stop.mock.calls.length === 1)).toBe(true)
   })
+
+  it('schedules sustained start/stop times and cancels future loop voices immediately on Stop', () => {
+    SoundEngine.startSustainedNote('loop-0-0', 220, TEST_PARAMS, 1.5)
+    const voices = (SoundEngine as unknown as { voices: Map<string, { oscs: FakeOsc[]; startTime: number }> }).voices
+    const loopVoice = voices.get('loop-0-0')!
+    expect(loopVoice.startTime).toBeCloseTo(1.5, 5)
+    expect(loopVoice.oscs.every((o) => o.start.mock.calls[0]?.[0] === 1.5)).toBe(true)
+
+    // Scheduled future release keeps voice tracked so Stop can cancel it
+    SoundEngine.stopSustainedNote('loop-0-0', 1.9)
+    expect(voices.has('loop-0-0')).toBe(true)
+
+    // Immediate stop overrides the future schedule
+    SoundEngine.stopVoicesByPrefix('loop-')
+    expect(voices.has('loop-0-0')).toBe(false)
+    expect(loopVoice.oscs.every((o) => o.stop.mock.calls.length === 2)).toBe(true)
+  })
+
+  it('schedules drums with future start time and cancels them on cancelScheduledDrums()', () => {
+    SoundEngine.playDrum('kick', TEST_PARAMS, 0, 1.4)
+    const shots = (SoundEngine as unknown as { scheduledOneShots: Set<{ nodes: Array<{ stop: ReturnType<typeof vi.fn> }> }> }).scheduledOneShots
+    expect(shots.size).toBe(1)
+    const [shot] = Array.from(shots)
+    expect(shot.nodes[0].stop).toHaveBeenCalledTimes(1)
+
+    SoundEngine.cancelScheduledDrums()
+    expect(shots.size).toBe(0)
+    expect(shot.nodes[0].stop).toHaveBeenCalledTimes(2)
+  })
 })

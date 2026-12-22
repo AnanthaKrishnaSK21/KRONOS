@@ -55,9 +55,8 @@ export function SynthKeyboard({ params, onNotePlay }: SynthKeyboardProps) {
   const [isLooping, setIsLooping] = useState(false)
   const [recordedNotes, setRecordedNotes] = useState<RecordedNote[]>([])
   const [loopDurationMs, setLoopDurationMs] = useState(0)
-  const [loopProgress, setLoopProgress] = useState(0) // 0..1
 
-  // Refs for low-latency audio/pointer callbacks
+  // Refs for low-latency audio/pointer callbacks & DOM progress bar (zero per-frame React state)
   const paramsRef = useRef(params)
   const octaveRef = useRef(octave)
   const isRecordingRef = useRef(false)
@@ -66,9 +65,11 @@ export function SynthKeyboard({ params, onNotePlay }: SynthKeyboardProps) {
   const recNotesRef = useRef<RecordedNote[]>([])
   const pointerDownRef = useRef(false)
   const pointerSemiRef = useRef<number | null>(null)
-  const loopTimersRef = useRef<number[]>([])
+  const loopIntervalRef = useRef<number | null>(null)
   const progressRafRef = useRef(0)
-  const loopCycleStartRef = useRef(0)
+  const progressBarRef = useRef<HTMLDivElement | null>(null)
+  const loopOriginSecRef = useRef(0)
+  const loopSemisKeyRef = useRef('')
 
   useEffect(() => {
     paramsRef.current = params
@@ -128,15 +129,20 @@ export function SynthKeyboard({ params, onNotePlay }: SynthKeyboardProps) {
   }, [])
 
   const stopLoopPlayback = useCallback(() => {
-    loopTimersRef.current.forEach((id) => window.clearTimeout(id))
-    loopTimersRef.current = []
+    if (loopIntervalRef.current !== null) {
+      window.clearInterval(loopIntervalRef.current)
+      loopIntervalRef.current = null
+    }
     if (progressRafRef.current) {
       cancelAnimationFrame(progressRafRef.current)
       progressRafRef.current = 0
     }
+    if (progressBarRef.current) {
+      progressBarRef.current.style.width = '0%'
+    }
+    loopSemisKeyRef.current = ''
     SoundEngine.stopVoicesByPrefix('loop-')
     setLoopSemis([])
-    setLoopProgress(0)
     setIsLooping(false)
   }, [])
 
@@ -180,57 +186,94 @@ export function SynthKeyboard({ params, onNotePlay }: SynthKeyboardProps) {
     }
   }
 
-  // Schedule continuous loop playback
+  // Lookahead loop playback anchored to AudioContext.currentTime
   useEffect(() => {
     if (!isLooping || recordedNotes.length === 0 || loopDurationMs <= 0) return
 
     let active = true
+    const loopDurationSec = loopDurationMs / 1000
+    const lookaheadSec = 0.12
+    const scheduledKeys = new Set<string>()
+    const visualQueue: Array<{ semi: number; onSec: number; offSec: number }> = []
+    let nextCycleIdx = 0
+    const barEl = progressBarRef.current
 
-    const scheduleCycle = () => {
+    loopOriginSecRef.current = SoundEngine.getAudioTime() + 0.02
+
+    const scheduleLookahead = () => {
       if (!active) return
-      loopCycleStartRef.current = performance.now()
+      const nowSec = SoundEngine.getAudioTime()
+      const horizonSec = nowSec + lookaheadSec
 
-      recordedNotes.forEach((note, idx) => {
-        const onId = window.setTimeout(() => {
-          if (!active) return
-          const vId = `loop-${idx}-${note.semi}`
-          SoundEngine.startSustainedNote(vId, note.freq, paramsRef.current)
-          setLoopSemis((prev) => (prev.includes(note.semi) ? prev : [...prev, note.semi]))
-        }, note.startMs)
-
-        const offId = window.setTimeout(() => {
-          if (!active) return
-          const vId = `loop-${idx}-${note.semi}`
-          SoundEngine.stopSustainedNote(vId)
-          setLoopSemis((prev) => prev.filter((s) => s !== note.semi))
-        }, note.endMs)
-
-        loopTimersRef.current.push(onId, offId)
-      })
-
-      const nextCycleId = window.setTimeout(() => {
-        if (!active) return
-        loopTimersRef.current = []
-        scheduleCycle()
-      }, loopDurationMs)
-      loopTimersRef.current.push(nextCycleId)
+      while (loopOriginSecRef.current + nextCycleIdx * loopDurationSec <= horizonSec) {
+        const cycleStart = loopOriginSecRef.current + nextCycleIdx * loopDurationSec
+        recordedNotes.forEach((note, idx) => {
+          const absOn = cycleStart + note.startMs / 1000
+          const absOff = cycleStart + note.endMs / 1000
+          const key = `${nextCycleIdx}-${idx}`
+          if (absOn <= horizonSec && !scheduledKeys.has(key)) {
+            scheduledKeys.add(key)
+            const vId = `loop-${key}-${note.semi}`
+            SoundEngine.startSustainedNote(vId, note.freq, paramsRef.current, absOn)
+            SoundEngine.stopSustainedNote(vId, absOff)
+            visualQueue.push({ semi: note.semi, onSec: absOn, offSec: absOff })
+          }
+        })
+        if (cycleStart + loopDurationSec <= horizonSec) {
+          nextCycleIdx += 1
+        } else {
+          break
+        }
+      }
     }
 
-    scheduleCycle()
+    scheduleLookahead()
+    loopIntervalRef.current = window.setInterval(scheduleLookahead, 25)
 
-    const tickProgress = () => {
+    const syncVisuals = () => {
       if (!active) return
-      const elapsed = (performance.now() - loopCycleStartRef.current) % loopDurationMs
-      setLoopProgress(elapsed / loopDurationMs)
-      progressRafRef.current = requestAnimationFrame(tickProgress)
+      const nowSec = SoundEngine.getAudioTime()
+      const elapsedSec = Math.max(0, nowSec - loopOriginSecRef.current)
+      const pct = ((elapsedSec % loopDurationSec) / loopDurationSec) * 100
+      if (barEl) {
+        barEl.style.width = `${pct.toFixed(2)}%`
+      }
+
+      // Prune expired events and update highlighted keys only on change
+      while (visualQueue.length > 0 && visualQueue[0].offSec < nowSec) {
+        visualQueue.shift()
+      }
+      const litSet = new Set<number>()
+      for (const ev of visualQueue) {
+        if (ev.onSec <= nowSec && ev.offSec >= nowSec) {
+          litSet.add(ev.semi)
+        }
+      }
+      const nextLit = Array.from(litSet).sort((a, b) => a - b)
+      const nextKey = nextLit.join(',')
+      if (nextKey !== loopSemisKeyRef.current) {
+        loopSemisKeyRef.current = nextKey
+        setLoopSemis(nextLit)
+      }
+
+      progressRafRef.current = requestAnimationFrame(syncVisuals)
     }
-    progressRafRef.current = requestAnimationFrame(tickProgress)
+    progressRafRef.current = requestAnimationFrame(syncVisuals)
 
     return () => {
       active = false
-      loopTimersRef.current.forEach((id) => window.clearTimeout(id))
-      loopTimersRef.current = []
-      if (progressRafRef.current) cancelAnimationFrame(progressRafRef.current)
+      if (loopIntervalRef.current !== null) {
+        window.clearInterval(loopIntervalRef.current)
+        loopIntervalRef.current = null
+      }
+      if (progressRafRef.current) {
+        cancelAnimationFrame(progressRafRef.current)
+        progressRafRef.current = 0
+      }
+      if (barEl) {
+        barEl.style.width = '0%'
+      }
+      loopSemisKeyRef.current = ''
       SoundEngine.stopVoicesByPrefix('loop-')
       setLoopSemis([])
     }
@@ -490,10 +533,11 @@ export function SynthKeyboard({ params, onNotePlay }: SynthKeyboardProps) {
 
         <div className="relative h-1.5 flex-1 overflow-hidden rounded-full bg-[#15181e]">
           <div
+            ref={progressBarRef}
             style={{
-              width: isLooping ? `${Math.round(loopProgress * 100)}%` : isRecording ? '100%' : '0%',
+              width: isRecording ? '100%' : '0%',
             }}
-            className={`h-full rounded-full transition-[width] duration-75 ${
+            className={`h-full rounded-full ${
               isRecording
                 ? 'animate-pulse bg-[#ff3b47]'
                 : 'bg-[var(--accent)] shadow-[0_0_8px_var(--accent-glow)]'

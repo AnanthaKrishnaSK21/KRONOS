@@ -26,6 +26,14 @@ interface SustainedVoice {
   oscs: OscillatorNode[]
   env: GainNode
   noise?: AudioBufferSourceNode
+  startTime: number
+  endedAt?: number
+}
+
+interface ScheduledOneShot {
+  nodes: Array<{ stop: (when?: number) => void }>
+  env: GainNode
+  endTime: number
 }
 
 class SoundEngineClass {
@@ -36,6 +44,7 @@ class SoundEngineClass {
   private muted = false
   private noiseBuffer: AudioBuffer | null = null
   private voices = new Map<string, SustainedVoice>()
+  private scheduledOneShots = new Set<ScheduledOneShot>()
 
   // Persistent FX nodes for dynamic signal chain routing
   private fxFilter: BiquadFilterNode | null = null
@@ -234,6 +243,49 @@ class SoundEngineClass {
     }
   }
 
+  /** Returns live AudioContext.currentTime, initializing the context if needed */
+  public getAudioTime(): number {
+    const ctx = this.ensureContext()
+    return ctx ? ctx.currentTime : performance.now() / 1000
+  }
+
+  private trackOneShot(nodes: Array<{ stop: (when?: number) => void }>, env: GainNode, endTime: number): void {
+    const shot: ScheduledOneShot = { nodes, env, endTime }
+    this.scheduledOneShots.add(shot)
+    // Prune already-finished shots cheaply
+    if (this.scheduledOneShots.size > 48 && this.ctx) {
+      const now = this.ctx.currentTime
+      for (const s of this.scheduledOneShots) {
+        if (s.endTime < now) this.scheduledOneShots.delete(s)
+      }
+    }
+  }
+
+  /** Immediately cancels any scheduled drums/one-shots that have not yet finished */
+  public cancelScheduledDrums(): void {
+    const ctx = this.ctx
+    if (!ctx) return
+    const now = ctx.currentTime
+    for (const shot of this.scheduledOneShots) {
+      if (shot.endTime > now) {
+        try {
+          shot.env.gain.cancelScheduledValues(now)
+          shot.env.gain.setValueAtTime(0.0001, now)
+        } catch {
+          // ignore scheduling edge cases
+        }
+        shot.nodes.forEach((n) => {
+          try {
+            n.stop(now + 0.005)
+          } catch {
+            // already stopped
+          }
+        })
+      }
+    }
+    this.scheduledOneShots.clear()
+  }
+
   public getAnalyser(): AnalyserNode | null {
     return this.analyser
   }
@@ -380,12 +432,12 @@ class SoundEngineClass {
   }
 
   /** Real polyphonic synth voice routed through the active DSP signal chain */
-  public playSynthNote(freq: number, params: SynthParams, duration = 0.28): void {
+  public playSynthNote(freq: number, params: SynthParams, duration = 0.28, startTime?: number): void {
     if (this.muted) return
     const ctx = this.ensureContext()
     if (!ctx || !this.inputBus) return
     this.syncParams(params)
-    const now = ctx.currentTime
+    const now = startTime !== undefined ? Math.max(ctx.currentTime, startTime) : ctx.currentTime
 
     const filter = ctx.createBiquadFilter()
     filter.type = 'lowpass'
@@ -422,6 +474,8 @@ class SoundEngineClass {
     env.connect(this.inputBus)
 
     const detuneCents = (params.detune / 100) * 28
+    const shotNodes: Array<{ stop: (when?: number) => void }> = []
+    const endTime = now + duration + 0.35
 
     if (params.oscA > 2) {
       const oscA = ctx.createOscillator()
@@ -433,7 +487,8 @@ class SoundEngineClass {
       oscA.connect(gA)
       gA.connect(bus)
       oscA.start(now)
-      oscA.stop(now + duration + 0.35)
+      oscA.stop(endTime)
+      shotNodes.push(oscA)
     }
 
     if (params.oscB > 2) {
@@ -446,7 +501,8 @@ class SoundEngineClass {
       oscB.connect(gB)
       gB.connect(bus)
       oscB.start(now)
-      oscB.stop(now + duration + 0.35)
+      oscB.stop(endTime)
+      shotNodes.push(oscB)
     }
 
     if (params.sub > 2) {
@@ -458,7 +514,8 @@ class SoundEngineClass {
       sub.connect(gS)
       gS.connect(bus)
       sub.start(now)
-      sub.stop(now + duration + 0.35)
+      sub.stop(endTime)
+      shotNodes.push(sub)
     }
 
     if (params.noise > 4) {
@@ -471,18 +528,28 @@ class SoundEngineClass {
       gN.connect(bus)
       noise.start(now)
       noise.stop(now + 0.1)
+      shotNodes.push(noise)
+    }
+
+    if (shotNodes.length > 0) {
+      this.trackOneShot(shotNodes, env, endTime)
     }
   }
 
   /** Starts a real sustained polyphonic voice that holds until stopSustainedNote is called */
-  public startSustainedNote(voiceId: string, freq: number, params: SynthParams): void {
+  public startSustainedNote(
+    voiceId: string,
+    freq: number,
+    params: SynthParams,
+    startTime?: number,
+  ): void {
     if (this.muted) return
     const ctx = this.ensureContext()
     if (!ctx || !this.inputBus) return
     // Release any existing voice on the same ID first to prevent overlap/leaks
     this.stopSustainedNote(voiceId)
     this.syncParams(params)
-    const now = ctx.currentTime
+    const now = startTime !== undefined ? Math.max(ctx.currentTime, startTime) : ctx.currentTime
 
     const filter = ctx.createBiquadFilter()
     filter.type = 'lowpass'
@@ -569,24 +636,59 @@ class SoundEngineClass {
       noise.start(now)
     }
 
-    this.voices.set(voiceId, { oscs, env, noise })
+    this.voices.set(voiceId, { oscs, env, noise, startTime: now })
   }
 
-  /** Smoothly releases and disposes a sustained voice */
-  public stopSustainedNote(voiceId: string): void {
+  /** Smoothly releases and disposes a sustained voice (or cancels a future scheduled one) */
+  public stopSustainedNote(voiceId: string, stopTime?: number): void {
     const voice = this.voices.get(voiceId)
     if (!voice || !this.ctx) return
-    this.voices.delete(voiceId)
-    const now = this.ctx.currentTime
+    const ctxNow = this.ctx.currentTime
+    const isScheduledStop = stopTime !== undefined
+    const targetTime = isScheduledStop ? Math.max(ctxNow, stopTime) : ctxNow
+
+    // Immediate cancellation path (e.g., user hits Stop)
+    if (!isScheduledStop) {
+      this.voices.delete(voiceId)
+      const release = voice.startTime > ctxNow ? 0.01 : 0.09
+      try {
+        voice.env.gain.cancelScheduledValues(ctxNow)
+        voice.env.gain.setValueAtTime(
+          voice.startTime > ctxNow ? 0.0001 : Math.max(0.001, voice.env.gain.value),
+          ctxNow,
+        )
+        voice.env.gain.exponentialRampToValueAtTime(0.0008, ctxNow + release)
+      } catch {
+        // ignore scheduling edge cases
+      }
+      const stopAt = ctxNow + release + 0.02
+      voice.oscs.forEach((o) => {
+        try {
+          o.stop(stopAt)
+        } catch {
+          // already stopped
+        }
+      })
+      if (voice.noise) {
+        try {
+          voice.noise.stop(stopAt)
+        } catch {
+          // already stopped
+        }
+      }
+      return
+    }
+
+    // Scheduled release path for lookahead loop playback (keep voice in Map until Stop or overwrite)
     const release = 0.09
     try {
-      voice.env.gain.cancelScheduledValues(now)
-      voice.env.gain.setValueAtTime(Math.max(0.001, voice.env.gain.value), now)
-      voice.env.gain.exponentialRampToValueAtTime(0.0008, now + release)
+      voice.env.gain.setValueAtTime(Math.max(0.001, voice.env.gain.value), targetTime)
+      voice.env.gain.exponentialRampToValueAtTime(0.0008, targetTime + release)
     } catch {
       // ignore scheduling edge cases
     }
-    const stopAt = now + release + 0.03
+    const stopAt = targetTime + release + 0.03
+    voice.endedAt = stopAt
     voice.oscs.forEach((o) => {
       try {
         o.stop(stopAt)
@@ -620,11 +722,16 @@ class SoundEngineClass {
   }
 
   /** Sequencer voices: kick, snare, hat, bass routed through inputBus */
-  public playDrum(type: 'kick' | 'snare' | 'hat' | 'bass', params: SynthParams, stepIndex = 0): void {
+  public playDrum(
+    type: 'kick' | 'snare' | 'hat' | 'bass',
+    params: SynthParams,
+    stepIndex = 0,
+    startTime?: number,
+  ): void {
     if (this.muted) return
     const ctx = this.ensureContext()
     if (!ctx || !this.inputBus) return
-    const now = ctx.currentTime
+    const now = startTime !== undefined ? Math.max(ctx.currentTime, startTime) : ctx.currentTime
 
     if (type === 'kick') {
       const osc = ctx.createOscillator()
@@ -638,6 +745,7 @@ class SoundEngineClass {
       gain.connect(this.inputBus)
       osc.start(now)
       osc.stop(now + 0.25)
+      this.trackOneShot([osc], gain, now + 0.25)
     } else if (type === 'snare') {
       const noise = ctx.createBufferSource()
       noise.buffer = this.getNoiseBuffer(ctx)
@@ -652,6 +760,7 @@ class SoundEngineClass {
       gain.connect(this.inputBus)
       noise.start(now)
       noise.stop(now + 0.12)
+      this.trackOneShot([noise], gain, now + 0.12)
     } else if (type === 'hat') {
       const noise = ctx.createBufferSource()
       noise.buffer = this.getNoiseBuffer(ctx)
@@ -666,10 +775,11 @@ class SoundEngineClass {
       gain.connect(this.inputBus)
       noise.start(now)
       noise.stop(now + 0.05)
+      this.trackOneShot([noise], gain, now + 0.05)
     } else if (type === 'bass') {
       const scale = [55, 55, 65.41, 73.42, 82.41, 55, 98.0, 82.41]
       const f = scale[stepIndex % scale.length]
-      this.playSynthNote(f, params, 0.18)
+      this.playSynthNote(f, params, 0.18, now)
     }
   }
 }
