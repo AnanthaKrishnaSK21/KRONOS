@@ -22,6 +22,12 @@ export interface DspChainItem {
   enabled: boolean
 }
 
+interface SustainedVoice {
+  oscs: OscillatorNode[]
+  env: GainNode
+  noise?: AudioBufferSourceNode
+}
+
 class SoundEngineClass {
   private ctx: AudioContext | null = null
   private inputBus: GainNode | null = null
@@ -29,6 +35,7 @@ class SoundEngineClass {
   private analyser: AnalyserNode | null = null
   private muted = false
   private noiseBuffer: AudioBuffer | null = null
+  private voices = new Map<string, SustainedVoice>()
 
   // Persistent FX nodes for dynamic signal chain routing
   private fxFilter: BiquadFilterNode | null = null
@@ -221,6 +228,7 @@ class SoundEngineClass {
 
   public setMuted(muted: boolean): void {
     this.muted = muted
+    if (muted) this.stopAllSustainedNotes()
     if (this.masterGain && this.ctx) {
       this.masterGain.gain.setTargetAtTime(muted ? 0 : 0.72, this.ctx.currentTime, 0.015)
     }
@@ -463,6 +471,142 @@ class SoundEngineClass {
       gN.connect(bus)
       noise.start(now)
       noise.stop(now + 0.1)
+    }
+  }
+
+  /** Starts a real sustained polyphonic voice that holds until stopSustainedNote is called */
+  public startSustainedNote(voiceId: string, freq: number, params: SynthParams): void {
+    if (this.muted) return
+    const ctx = this.ensureContext()
+    if (!ctx || !this.inputBus) return
+    // Release any existing voice on the same ID first to prevent overlap/leaks
+    this.stopSustainedNote(voiceId)
+    this.syncParams(params)
+    const now = ctx.currentTime
+
+    const filter = ctx.createBiquadFilter()
+    filter.type = 'lowpass'
+    const cutoffHz = 140 + Math.pow(params.cutoff / 100, 2.2) * 8200
+    filter.frequency.setValueAtTime(Math.min(cutoffHz * 1.25, 14000), now)
+    filter.frequency.setTargetAtTime(Math.max(120, cutoffHz * 0.72), now + 0.08, 0.14)
+    filter.Q.value = 0.8 + (params.resonance / 100) * 14
+
+    const env = ctx.createGain()
+    const peak = params.overdrive ? 0.22 : 0.15
+    env.gain.setValueAtTime(0.001, now)
+    env.gain.linearRampToValueAtTime(peak, now + 0.015)
+
+    const shaper = ctx.createWaveShaper()
+    const driveAmount = (params.drive + (params.overdrive ? 45 : 0)) * 0.65
+    if (driveAmount > 2) {
+      const k = driveAmount
+      const n = 256
+      const curve = new Float32Array(n)
+      for (let i = 0; i < n; i++) {
+        const x = (i * 2) / n - 1
+        curve[i] = ((Math.PI + k) * x) / (Math.PI + k * Math.abs(x))
+      }
+      shaper.curve = curve
+      shaper.oversample = '2x'
+    }
+
+    const bus = ctx.createGain()
+    bus.connect(shaper)
+    shaper.connect(filter)
+    filter.connect(env)
+    env.connect(this.inputBus)
+
+    const detuneCents = (params.detune / 100) * 28
+    const oscs: OscillatorNode[] = []
+
+    if (params.oscA > 2) {
+      const oscA = ctx.createOscillator()
+      const gA = ctx.createGain()
+      oscA.type = 'sawtooth'
+      oscA.frequency.value = freq
+      oscA.detune.value = -detuneCents
+      gA.gain.value = params.oscA / 120
+      oscA.connect(gA)
+      gA.connect(bus)
+      oscA.start(now)
+      oscs.push(oscA)
+    }
+
+    if (params.oscB > 2) {
+      const oscB = ctx.createOscillator()
+      const gB = ctx.createGain()
+      oscB.type = 'square'
+      oscB.frequency.value = freq * 1.002
+      oscB.detune.value = detuneCents
+      gB.gain.value = params.oscB / 160
+      oscB.connect(gB)
+      gB.connect(bus)
+      oscB.start(now)
+      oscs.push(oscB)
+    }
+
+    if (params.sub > 2) {
+      const sub = ctx.createOscillator()
+      const gS = ctx.createGain()
+      sub.type = 'sine'
+      sub.frequency.value = freq * 0.5
+      gS.gain.value = params.sub / 100
+      sub.connect(gS)
+      gS.connect(bus)
+      sub.start(now)
+      oscs.push(sub)
+    }
+
+    let noise: AudioBufferSourceNode | undefined
+    if (params.noise > 6) {
+      noise = ctx.createBufferSource()
+      noise.buffer = this.getNoiseBuffer(ctx)
+      noise.loop = true
+      const gN = ctx.createGain()
+      gN.gain.value = (params.noise / 100) * 0.06
+      noise.connect(gN)
+      gN.connect(bus)
+      noise.start(now)
+    }
+
+    this.voices.set(voiceId, { oscs, env, noise })
+  }
+
+  /** Smoothly releases and disposes a sustained voice */
+  public stopSustainedNote(voiceId: string): void {
+    const voice = this.voices.get(voiceId)
+    if (!voice || !this.ctx) return
+    this.voices.delete(voiceId)
+    const now = this.ctx.currentTime
+    const release = 0.09
+    try {
+      voice.env.gain.cancelScheduledValues(now)
+      voice.env.gain.setValueAtTime(Math.max(0.001, voice.env.gain.value), now)
+      voice.env.gain.exponentialRampToValueAtTime(0.0008, now + release)
+    } catch {
+      // ignore scheduling edge cases
+    }
+    const stopAt = now + release + 0.03
+    voice.oscs.forEach((o) => {
+      try {
+        o.stop(stopAt)
+      } catch {
+        // already stopped
+      }
+    })
+    if (voice.noise) {
+      try {
+        voice.noise.stop(stopAt)
+      } catch {
+        // already stopped
+      }
+    }
+  }
+
+  /** Stops all currently held sustained voices */
+  public stopAllSustainedNotes(): void {
+    for (const id of Array.from(this.voices.keys())) {
+      this.stopSustainedNote(id)
     }
   }
 
