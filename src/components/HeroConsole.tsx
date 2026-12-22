@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { motion, useMotionTemplate, useMotionValue, useSpring } from 'motion/react'
 import { SoundEngine, type SynthParams } from '../utils/SoundEngine'
 import { CornerScrews, ModuleHeader } from './HardwareChrome'
@@ -12,6 +12,8 @@ interface HeroConsoleProps {
   onTriggerChord: () => void
 }
 
+type DisplayMode = 'scope' | 'fft'
+
 export function HeroConsole({
   params,
   bpm,
@@ -22,6 +24,10 @@ export function HeroConsole({
 }: HeroConsoleProps) {
   const cardRef = useRef<HTMLDivElement>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
+  const [displayMode, setDisplayMode] = useState<DisplayMode>('scope')
+  const [vuLevel, setVuLevel] = useState(0)
+  const [vuPeak, setVuPeak] = useState(0)
+  const vuRef = useRef({ level: 0, peak: 0, holdFrames: 0 })
 
   const rxRaw = useMotionValue(0)
   const ryRaw = useMotionValue(0)
@@ -53,7 +59,7 @@ export function HeroConsole({
     syRaw.set(20)
   }
 
-  // Real-time Oscilloscope driven by Web Audio Analyser OR live synthesized parameter curve
+  // Real-time Oscilloscope / Logarithmic FFT Spectrum + VU Ballistics
   useEffect(() => {
     const canvas = canvasRef.current
     if (!canvas) return
@@ -62,7 +68,10 @@ export function HeroConsole({
 
     let raf = 0
     let phase = 0
-    const timeData = new Uint8Array(128)
+    let meterTick = 0
+    const timeData = new Uint8Array(256)
+    const freqData = new Uint8Array(256)
+    const rmsBuf = new Float32Array(new ArrayBuffer(256 * 4))
 
     const getAccentHex = () => {
       if (accent === 'cyan') return '#00F0FF'
@@ -74,7 +83,7 @@ export function HeroConsole({
       const w = canvas.width
       const h = canvas.height
       const mid = h / 2
-      const color = getAccentHex()
+      const color = params.overdrive ? '#ff3b47' : getAccentHex()
 
       ctx.clearRect(0, 0, w, h)
 
@@ -92,17 +101,14 @@ export function HeroConsole({
       }
       ctx.stroke()
 
-      // Center zero line
-      ctx.strokeStyle = 'rgba(255,255,255,0.1)'
-      ctx.beginPath()
-      ctx.moveTo(0, mid)
-      ctx.lineTo(w, mid)
-      ctx.stroke()
-
       const analyser = SoundEngine.getAnalyser()
       let hasLiveSignal = false
+      let rawRms = 0
+
       if (analyser) {
+        rawRms = SoundEngine.getMeterLevel(rmsBuf)
         analyser.getByteTimeDomainData(timeData)
+        analyser.getByteFrequencyData(freqData)
         for (let i = 0; i < timeData.length; i++) {
           if (Math.abs(timeData[i] - 128) > 2) {
             hasLiveSignal = true
@@ -111,38 +117,109 @@ export function HeroConsole({
         }
       }
 
-      ctx.save()
-      ctx.strokeStyle = params.overdrive ? '#ff3b47' : color
-      ctx.lineWidth = 2.2
-      ctx.shadowColor = params.overdrive ? 'rgba(255,59,71,0.75)' : color
-      ctx.shadowBlur = 10
-      ctx.beginPath()
+      // Smooth VU meter ballistics (fast attack, graceful decay, lingering peak)
+      const st = vuRef.current
+      const target = hasLiveSignal ? rawRms : playing ? 0.14 : 0.03
+      if (target > st.level) st.level = st.level * 0.35 + target * 0.65
+      else st.level = Math.max(0, st.level * 0.89)
 
-      const freq = 1.6 + (params.cutoff / 100) * 4.5
-      const detuneSpread = (params.detune / 100) * 0.65
-      const driveMult = 1 + (params.drive / 100) * 2.2 + (params.overdrive ? 1.8 : 0)
-      const amp = (h * 0.34) * (0.45 + (params.oscA + params.oscB) / 280)
-
-      for (let x = 0; x < w; x++) {
-        const t = x / w
-        let y = 0
-        if (hasLiveSignal) {
-          const idx = Math.floor(t * (timeData.length - 1))
-          const norm = (timeData[idx] - 128) / 128
-          y = mid + norm * (h * 0.44)
-        } else {
-          const w1 = Math.sin((t * freq * Math.PI * 2) + phase)
-          const w2 = Math.sin((t * (freq * (1 + detuneSpread * 0.14)) * Math.PI * 2) - phase * 0.6)
-          const res = Math.sin((t * freq * 3 * Math.PI * 2) + phase * 1.4) * (params.resonance / 100) * 0.28
-          const raw = (w1 * 0.62 + w2 * 0.38 + res) * driveMult
-          const shaped = Math.tanh(raw)
-          y = mid + shaped * amp
-        }
-        if (x === 0) ctx.moveTo(x, y)
-        else ctx.lineTo(x, y)
+      if (st.level >= st.peak) {
+        st.peak = st.level
+        st.holdFrames = 38
+      } else if (st.holdFrames > 0) {
+        st.holdFrames -= 1
+      } else {
+        st.peak = Math.max(st.level, st.peak - 0.015)
       }
-      ctx.stroke()
-      ctx.restore()
+
+      meterTick += 1
+      if (meterTick % 3 === 0) {
+        setVuLevel(st.level)
+        setVuPeak(st.peak)
+      }
+
+      if (displayMode === 'scope') {
+        // Center zero line
+        ctx.strokeStyle = 'rgba(255,255,255,0.1)'
+        ctx.beginPath()
+        ctx.moveTo(0, mid)
+        ctx.lineTo(w, mid)
+        ctx.stroke()
+
+        ctx.save()
+        ctx.strokeStyle = color
+        ctx.lineWidth = 2.2
+        ctx.shadowColor = color
+        ctx.shadowBlur = 10
+        ctx.beginPath()
+
+        const freq = 1.6 + (params.cutoff / 100) * 4.5
+        const detuneSpread = (params.detune / 100) * 0.65
+        const driveMult = 1 + (params.drive / 100) * 2.2 + (params.overdrive ? 1.8 : 0)
+        const amp = h * 0.34 * (0.45 + (params.oscA + params.oscB) / 280)
+
+        for (let x = 0; x < w; x++) {
+          const t = x / w
+          let y = 0
+          if (hasLiveSignal) {
+            const idx = Math.floor(t * (timeData.length - 1))
+            const norm = (timeData[idx] - 128) / 128
+            y = mid + norm * (h * 0.44)
+          } else {
+            const w1 = Math.sin(t * freq * Math.PI * 2 + phase)
+            const w2 = Math.sin(t * (freq * (1 + detuneSpread * 0.14)) * Math.PI * 2 - phase * 0.6)
+            const res = Math.sin(t * freq * 3 * Math.PI * 2 + phase * 1.4) * (params.resonance / 100) * 0.28
+            const raw = (w1 * 0.62 + w2 * 0.38 + res) * driveMult
+            y = mid + Math.tanh(raw) * amp
+          }
+          if (x === 0) ctx.moveTo(x, y)
+          else ctx.lineTo(x, y)
+        }
+        ctx.stroke()
+        ctx.restore()
+      } else {
+        // Logarithmic FFT Spectrum Analyzer + Cutoff Curve Overlay
+        const bars = 32
+        const gap = 4
+        const barW = (w - gap * (bars - 1)) / bars
+        const cutoffNorm = params.cutoff / 100
+
+        for (let i = 0; i < bars; i++) {
+          const t = i / (bars - 1)
+          // Logarithmic bin mapping so bass gets generous resolution
+          const bin = Math.min(freqData.length - 1, Math.floor(Math.pow(t, 2.0) * (freqData.length * 0.72)))
+          let mag = 0
+          if (hasLiveSignal) {
+            mag = freqData[bin] / 255
+          } else {
+            // Synthesized preview spectrum reflecting filter cutoff & resonance
+            const slope = t <= cutoffNorm ? 0.65 - t * 0.25 : Math.max(0.04, 0.55 * Math.exp(-(t - cutoffNorm) * 7))
+            const peakBump = Math.exp(-Math.pow((t - cutoffNorm) * 10, 2)) * (params.resonance / 100) * 0.45
+            const flutter = 0.06 * Math.sin(phase * 1.8 + i * 0.55)
+            mag = Math.max(0.04, Math.min(1, slope + peakBump + flutter))
+          }
+
+          const bh = mag * (h - 14)
+          const x = i * (barW + gap)
+          ctx.fillStyle = color
+          ctx.globalAlpha = 0.22 + mag * 0.75
+          ctx.fillRect(x, h - bh, barW, bh)
+          ctx.globalAlpha = 1
+          // Crisp cap LED
+          ctx.fillStyle = '#eef0f4'
+          ctx.fillRect(x, h - bh - 2, barW, 2)
+        }
+
+        // Filter cutoff marker line
+        const cutX = cutoffNorm * w
+        ctx.strokeStyle = 'rgba(255,255,255,0.45)'
+        ctx.setLineDash([4, 4])
+        ctx.beginPath()
+        ctx.moveTo(cutX, 0)
+        ctx.lineTo(cutX, h)
+        ctx.stroke()
+        ctx.setLineDash([])
+      }
 
       phase += playing ? 0.09 + (bpm / 180) * 0.05 : 0.032
       raf = requestAnimationFrame(draw)
@@ -150,7 +227,9 @@ export function HeroConsole({
 
     raf = requestAnimationFrame(draw)
     return () => cancelAnimationFrame(raf)
-  }, [params, bpm, playing, accent])
+  }, [params, bpm, playing, accent, displayMode])
+
+  const vuSegments = 14
 
   return (
     <div style={{ perspective: 1100 }} className="w-full">
@@ -163,7 +242,6 @@ export function HeroConsole({
       >
         <CornerScrews />
 
-        {/* Dynamic specular sheen opposite the tilt angle */}
         <motion.div
           aria-hidden="true"
           style={{ background: sheenBg }}
@@ -172,52 +250,99 @@ export function HeroConsole({
 
         <ModuleHeader
           code="MOD-01"
-          title="OSCILLOSCOPE // TELEMETRY"
+          title="SCOPE / FFT // TELEMETRY"
           active={playing || params.overdrive}
           right={
-            <span className="font-mono text-[10px] tracking-[0.14em] text-[#7c8494]">
-              {params.overdrive ? 'OVERDRIVE' : 'NOMINAL'}
-            </span>
+            <div className="hw-well flex items-center rounded p-0.5">
+              {(['scope', 'fft'] as DisplayMode[]).map((mode) => (
+                <button
+                  key={mode}
+                  type="button"
+                  onClick={() => {
+                    SoundEngine.playClick(mode === 'fft' ? 1.2 : 0.95, 0.07)
+                    setDisplayMode(mode)
+                  }}
+                  className={`rounded-[3px] px-2 py-0.5 font-mono text-[9px] font-semibold tracking-[0.14em] uppercase transition-colors ${
+                    displayMode === mode
+                      ? 'bg-[var(--accent)] text-[#08090c]'
+                      : 'text-[#7c8494] hover:text-white'
+                  }`}
+                >
+                  {mode}
+                </button>
+              ))}
+            </div>
           }
         />
 
-        {/* CRT Frosted Glass Screen */}
-        <div
-          role="button"
-          tabIndex={0}
-          data-cursor="PING"
-          onClick={onTriggerChord}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' || e.key === ' ') {
-              e.preventDefault()
-              onTriggerChord()
-            }
-          }}
-          className="hw-screen relative overflow-hidden rounded-lg border border-white/[0.06] p-2 transition-transform active:scale-[0.995]"
-        >
-          <div className="mb-1.5 flex items-center justify-between px-2 font-mono text-[9px] tracking-[0.16em] text-[#6d7584] uppercase">
-            <span>CH-A: SAW/SQ</span>
-            <span className="text-[var(--accent)] tabular-nums">
-              {Math.round(140 + Math.pow(params.cutoff / 100, 2.2) * 8200)} HZ
-            </span>
-            <span>48KHZ / 24B</span>
+        {/* CRT Screen + Vertical Ballistic VU Meter */}
+        <div className="flex gap-3">
+          <div
+            role="button"
+            tabIndex={0}
+            data-cursor="PING"
+            onClick={onTriggerChord}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault()
+                onTriggerChord()
+              }
+            }}
+            className="hw-screen relative min-w-0 flex-1 overflow-hidden rounded-lg border border-white/[0.06] p-2 transition-transform active:scale-[0.995]"
+          >
+            <div className="mb-1.5 flex items-center justify-between px-2 font-mono text-[9px] tracking-[0.16em] text-[#6d7584] uppercase">
+              <span>{displayMode === 'scope' ? 'CH-A: SAW/SQ' : 'LOG FFT 512'}</span>
+              <span className="text-[var(--accent)] tabular-nums">
+                {Math.round(140 + Math.pow(params.cutoff / 100, 2.2) * 8200)} HZ
+              </span>
+              <span>48KHZ / 24B</span>
+            </div>
+
+            <canvas
+              ref={canvasRef}
+              width={480}
+              height={176}
+              className="h-[156px] w-full rounded sm:h-[176px]"
+            />
+
+            <div className="mt-1.5 flex items-center justify-between px-2 font-mono text-[9px] tracking-[0.14em] text-[#5e6573] uppercase">
+              <span>STEP {(activeStep + 1).toString().padStart(2, '0')}/16</span>
+              <span className="text-white/45">TAP TO AUDITION</span>
+              <span>Q: {(0.8 + (params.resonance / 100) * 14).toFixed(1)}</span>
+            </div>
           </div>
 
-          <canvas
-            ref={canvasRef}
-            width={520}
-            height={176}
-            className="h-[156px] w-full rounded sm:h-[176px]"
-          />
-
-          <div className="mt-1.5 flex items-center justify-between px-2 font-mono text-[9px] tracking-[0.14em] text-[#5e6573] uppercase">
-            <span>STEP {(activeStep + 1).toString().padStart(2, '0')}/16</span>
-            <span className="text-white/45">TAP SCREEN TO AUDITION</span>
-            <span>Q: {(0.8 + (params.resonance / 100) * 14).toFixed(1)}</span>
+          {/* Real-time Vertical LED VU Peak Meter */}
+          <div className="hw-well flex w-7 shrink-0 flex-col items-center justify-between rounded-lg p-1.5">
+            <span className="font-mono text-[7px] tracking-[0.1em] text-[#6d7584]">VU</span>
+            <div className="flex flex-1 flex-col-reverse justify-between gap-[3px] py-1.5">
+              {Array.from({ length: vuSegments }).map((_, idx) => {
+                const threshold = (idx + 1) / vuSegments
+                const lit = vuLevel >= threshold - 0.04
+                const isPeak = Math.round(vuPeak * vuSegments) === idx + 1 && vuPeak > 0.08
+                const colorClass =
+                  idx >= 12
+                    ? 'bg-[#ff3b47] shadow-[0_0_6px_rgba(255,59,71,0.8)]'
+                    : idx >= 9
+                      ? 'bg-[#ffb020] shadow-[0_0_5px_rgba(255,176,32,0.7)]'
+                      : 'bg-[var(--accent)] shadow-[0_0_5px_var(--accent-glow)]'
+                return (
+                  <span
+                    key={idx}
+                    className={`h-[6px] w-3.5 rounded-[1px] transition-colors duration-75 ${
+                      lit || isPeak ? colorClass : 'bg-[#171a20]'
+                    }`}
+                  />
+                )
+              })}
+            </div>
+            <span className="font-mono text-[7px] text-[#6d7584]">
+              {vuLevel > 0.85 ? 'PK' : 'dB'}
+            </span>
           </div>
         </div>
 
-        {/* Bottom mini OLED readouts + hardware vents */}
+        {/* Bottom mini OLED readouts */}
         <div className="mt-4 grid grid-cols-3 gap-2.5">
           <div className="hw-well rounded-md px-3 py-2">
             <div className="engraved-label text-[8px] text-[#6d7584]">TEMPO</div>
@@ -241,7 +366,6 @@ export function HeroConsole({
           </div>
         </div>
 
-        {/* Machined ventilation louver strip */}
         <div className="mt-4 flex items-center justify-between gap-4">
           <div className="hw-vents h-2.5 flex-1 rounded-sm" />
           <span className="font-mono text-[9px] tracking-[0.18em] text-[#555c69] uppercase">

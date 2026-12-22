@@ -1,6 +1,7 @@
 /**
- * Pure Web Audio API tactile sound & synth engine for KRONOS-09.
- * Zero external audio assets required. Lazy-initializes on first user gesture.
+ * Pure Web Audio API tactile sound & modular DSP engine for KRONOS-09.
+ * Features a live re-routable signal chain matching DspModuleDock order,
+ * real FFT spectrum data, and peak/RMS VU telemetry.
  */
 
 export interface SynthParams {
@@ -16,12 +17,38 @@ export interface SynthParams {
   overdrive: boolean
 }
 
+export interface DspChainItem {
+  id: string
+  enabled: boolean
+}
+
 class SoundEngineClass {
   private ctx: AudioContext | null = null
+  private inputBus: GainNode | null = null
   private masterGain: GainNode | null = null
   private analyser: AnalyserNode | null = null
   private muted = false
   private noiseBuffer: AudioBuffer | null = null
+
+  // Persistent FX nodes for dynamic signal chain routing
+  private fxFilter: BiquadFilterNode | null = null
+  private fxDelay: DelayNode | null = null
+  private fxDelayFeedback: GainNode | null = null
+  private fxDelayWet: GainNode | null = null
+  private fxDelayBus: GainNode | null = null
+  private fxChorusDelay: DelayNode | null = null
+  private fxChorusLfo: OscillatorNode | null = null
+  private fxChorusDepth: GainNode | null = null
+  private fxBitcrush: WaveShaperNode | null = null
+  private fxLimiter: DynamicsCompressorNode | null = null
+
+  private activeChain: DspChainItem[] = [
+    { id: 'bitcrush', enabled: false },
+    { id: 'chorus', enabled: true },
+    { id: 'delay', enabled: true },
+    { id: 'filter', enabled: true },
+    { id: 'limiter', enabled: true },
+  ]
 
   private ensureContext(): AudioContext | null {
     if (typeof window === 'undefined') return null
@@ -30,19 +57,150 @@ class SoundEngineClass {
         window.AudioContext ||
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
       if (!AudioCtx) return null
-      this.ctx = new AudioCtx()
-      this.masterGain = this.ctx.createGain()
+      const ctx = new AudioCtx()
+      this.ctx = ctx
+
+      this.inputBus = ctx.createGain()
+      this.inputBus.gain.value = 1
+
+      this.masterGain = ctx.createGain()
       this.masterGain.gain.value = this.muted ? 0 : 0.72
-      this.analyser = this.ctx.createAnalyser()
-      this.analyser.fftSize = 256
-      this.analyser.smoothingTimeConstant = 0.75
+
+      this.analyser = ctx.createAnalyser()
+      this.analyser.fftSize = 512
+      this.analyser.smoothingTimeConstant = 0.78
+
+      // Build reusable DSP effect nodes
+      this.fxFilter = ctx.createBiquadFilter()
+      this.fxFilter.type = 'lowpass'
+      this.fxFilter.frequency.value = 3200
+      this.fxFilter.Q.value = 2.2
+
+      // Tape delay sub-bus (input -> delay -> feedback -> delay, dry+wet sum)
+      this.fxDelayBus = ctx.createGain()
+      this.fxDelay = ctx.createDelay(1.0)
+      this.fxDelay.delayTime.value = 0.28
+      this.fxDelayFeedback = ctx.createGain()
+      this.fxDelayFeedback.gain.value = 0.34
+      this.fxDelayWet = ctx.createGain()
+      this.fxDelayWet.gain.value = 0.32
+      this.fxDelayBus.connect(this.fxDelay)
+      this.fxDelay.connect(this.fxDelayFeedback)
+      this.fxDelayFeedback.connect(this.fxDelay)
+      this.fxDelay.connect(this.fxDelayWet)
+
+      // Chorus modulated delay
+      this.fxChorusDelay = ctx.createDelay(0.08)
+      this.fxChorusDelay.delayTime.value = 0.018
+      this.fxChorusLfo = ctx.createOscillator()
+      this.fxChorusLfo.type = 'sine'
+      this.fxChorusLfo.frequency.value = 0.45
+      this.fxChorusDepth = ctx.createGain()
+      this.fxChorusDepth.gain.value = 0.004
+      this.fxChorusLfo.connect(this.fxChorusDepth)
+      this.fxChorusDepth.connect(this.fxChorusDelay.delayTime)
+      this.fxChorusLfo.start()
+
+      // Bitcrusher / stepped quantization waveshaper
+      this.fxBitcrush = ctx.createWaveShaper()
+      const steps = 20
+      const samples = 1024
+      const curve = new Float32Array(samples)
+      for (let i = 0; i < samples; i++) {
+        const x = (i * 2) / samples - 1
+        curve[i] = Math.round(x * steps) / steps
+      }
+      this.fxBitcrush.curve = curve
+      this.fxBitcrush.oversample = 'none'
+
+      // Master brickwall limiter
+      this.fxLimiter = ctx.createDynamicsCompressor()
+      this.fxLimiter.threshold.value = -3
+      this.fxLimiter.knee.value = 6
+      this.fxLimiter.ratio.value = 12
+      this.fxLimiter.attack.value = 0.003
+      this.fxLimiter.release.value = 0.14
+
       this.masterGain.connect(this.analyser)
-      this.analyser.connect(this.ctx.destination)
+      this.analyser.connect(ctx.destination)
+
+      this.reconnectChain()
     }
     if (this.ctx.state === 'suspended') {
       void this.ctx.resume().catch(() => {})
     }
     return this.ctx
+  }
+
+  /** Rewires the actual Web Audio DSP graph to match the UI dock order */
+  public setDspChain(chain: DspChainItem[]): void {
+    this.activeChain = chain.map((c) => ({ id: c.id, enabled: c.enabled }))
+    if (this.ctx) this.reconnectChain()
+  }
+
+  /** Updates live filter cutoff/resonance & delay wet mix from console params */
+  public syncParams(params: SynthParams): void {
+    if (!this.ctx || !this.fxFilter || !this.fxDelayWet) return
+    const now = this.ctx.currentTime
+    const cutoffHz = 140 + Math.pow(params.cutoff / 100, 2.2) * 8200
+    this.fxFilter.frequency.setTargetAtTime(Math.min(cutoffHz, 14000), now, 0.03)
+    this.fxFilter.Q.setTargetAtTime(0.8 + (params.resonance / 100) * 12, now, 0.03)
+    this.fxDelayWet.gain.setTargetAtTime(0.12 + (params.reverb / 100) * 0.36, now, 0.04)
+  }
+
+  private reconnectChain(): void {
+    if (!this.ctx || !this.inputBus || !this.masterGain) return
+
+    // Safely disconnect managed routing outputs
+    try {
+      this.inputBus.disconnect()
+      this.fxFilter?.disconnect()
+      this.fxDelayBus?.disconnect()
+      this.fxDelayWet?.disconnect()
+      this.fxChorusDelay?.disconnect()
+      this.fxBitcrush?.disconnect()
+      this.fxLimiter?.disconnect()
+    } catch {
+      // ignore unconnected nodes
+    }
+
+    // Re-establish internal delay feedback loop
+    if (this.fxDelayBus && this.fxDelay && this.fxDelayFeedback && this.fxDelayWet) {
+      this.fxDelayBus.connect(this.fxDelay)
+    }
+
+    let tail: AudioNode = this.inputBus
+    const dryMerge = (source: AudioNode, wet: AudioNode) => {
+      const merge = this.ctx!.createGain()
+      source.connect(merge)
+      wet.connect(merge)
+      return merge
+    }
+
+    for (const mod of this.activeChain) {
+      if (!mod.enabled) continue
+      if (mod.id === 'bitcrush' && this.fxBitcrush) {
+        tail.connect(this.fxBitcrush)
+        tail = this.fxBitcrush
+      } else if (mod.id === 'chorus' && this.fxChorusDelay) {
+        const merge = this.ctx.createGain()
+        tail.connect(merge)
+        tail.connect(this.fxChorusDelay)
+        this.fxChorusDelay.connect(merge)
+        tail = merge
+      } else if (mod.id === 'delay' && this.fxDelayBus && this.fxDelayWet) {
+        tail.connect(this.fxDelayBus)
+        tail = dryMerge(tail, this.fxDelayWet)
+      } else if (mod.id === 'filter' && this.fxFilter) {
+        tail.connect(this.fxFilter)
+        tail = this.fxFilter
+      } else if (mod.id === 'limiter' && this.fxLimiter) {
+        tail.connect(this.fxLimiter)
+        tail = this.fxLimiter
+      }
+    }
+
+    tail.connect(this.masterGain)
   }
 
   private getNoiseBuffer(ctx: AudioContext): AudioBuffer {
@@ -72,8 +230,20 @@ class SoundEngineClass {
     return this.analyser
   }
 
-  /** Crisp mechanical key / button click */
-  public playClick(pitch = 1, volume = 0.14): void {
+  /** Computes current RMS level (0..1) from the live analyser */
+  public getMeterLevel(buf: Float32Array<ArrayBuffer>): number {
+    if (!this.analyser) return 0
+    this.analyser.getFloatTimeDomainData(buf)
+    let sum = 0
+    for (let i = 0; i < buf.length; i++) {
+      sum += buf[i] * buf[i]
+    }
+    const rms = Math.sqrt(sum / buf.length)
+    return Math.min(1, rms * 2.8)
+  }
+
+  /** Crisp mechanical key / button click (bypasses FX chain so clicks stay dry) */
+  public playClick(pitch = 1, volume = 0.12): void {
     if (this.muted) return
     const ctx = this.ensureContext()
     if (!ctx || !this.masterGain) return
@@ -83,15 +253,15 @@ class SoundEngineClass {
     const gain = ctx.createGain()
     osc.type = 'triangle'
     osc.frequency.setValueAtTime(1400 * pitch, now)
-    osc.frequency.exponentialRampToValueAtTime(220 * pitch, now + 0.028)
+    osc.frequency.exponentialRampToValueAtTime(220 * pitch, now + 0.026)
 
     gain.gain.setValueAtTime(volume, now)
-    gain.gain.exponentialRampToValueAtTime(0.0008, now + 0.032)
+    gain.gain.exponentialRampToValueAtTime(0.0008, now + 0.03)
 
     osc.connect(gain)
     gain.connect(this.masterGain)
     osc.start(now)
-    osc.stop(now + 0.038)
+    osc.stop(now + 0.036)
   }
 
   /** Soft rotary detent tick */
@@ -106,9 +276,9 @@ class SoundEngineClass {
     osc.type = 'sine'
     const base = 780 + normalized * 620
     osc.frequency.setValueAtTime(base, now)
-    osc.frequency.exponentialRampToValueAtTime(base * 0.4, now + 0.016)
+    osc.frequency.exponentialRampToValueAtTime(base * 0.4, now + 0.015)
 
-    gain.gain.setValueAtTime(0.06, now)
+    gain.gain.setValueAtTime(0.055, now)
     gain.gain.exponentialRampToValueAtTime(0.0008, now + 0.018)
 
     osc.connect(gain)
@@ -134,7 +304,7 @@ class SoundEngineClass {
     filter.type = 'lowpass'
     filter.frequency.value = 950
 
-    gain.gain.setValueAtTime(0.09, now)
+    gain.gain.setValueAtTime(0.085, now)
     gain.gain.exponentialRampToValueAtTime(0.0008, now + 0.052)
 
     osc.connect(filter)
@@ -174,7 +344,7 @@ class SoundEngineClass {
   public playOverdriveBurst(): void {
     if (this.muted) return
     const ctx = this.ensureContext()
-    if (!ctx || !this.masterGain) return
+    if (!ctx || !this.inputBus) return
     const now = ctx.currentTime
 
     const freqs = [110, 165, 220, 330, 440, 660]
@@ -195,17 +365,18 @@ class SoundEngineClass {
 
       osc.connect(filter)
       filter.connect(gain)
-      gain.connect(this.masterGain!)
+      gain.connect(this.inputBus!)
       osc.start(now + idx * 0.02)
       osc.stop(now + 0.62)
     })
   }
 
-  /** Real polyphonic chord / voice preview shaped by console knobs & faders */
+  /** Real polyphonic synth voice routed through the active DSP signal chain */
   public playSynthNote(freq: number, params: SynthParams, duration = 0.28): void {
     if (this.muted) return
     const ctx = this.ensureContext()
-    if (!ctx || !this.masterGain) return
+    if (!ctx || !this.inputBus) return
+    this.syncParams(params)
     const now = ctx.currentTime
 
     const filter = ctx.createBiquadFilter()
@@ -240,7 +411,7 @@ class SoundEngineClass {
     bus.connect(shaper)
     shaper.connect(filter)
     filter.connect(env)
-    env.connect(this.masterGain)
+    env.connect(this.inputBus)
 
     const detuneCents = (params.detune / 100) * 28
 
@@ -295,11 +466,11 @@ class SoundEngineClass {
     }
   }
 
-  /** Sequencer voices: kick, snare, hat, bass */
+  /** Sequencer voices: kick, snare, hat, bass routed through inputBus */
   public playDrum(type: 'kick' | 'snare' | 'hat' | 'bass', params: SynthParams, stepIndex = 0): void {
     if (this.muted) return
     const ctx = this.ensureContext()
-    if (!ctx || !this.masterGain) return
+    if (!ctx || !this.inputBus) return
     const now = ctx.currentTime
 
     if (type === 'kick') {
@@ -311,7 +482,7 @@ class SoundEngineClass {
       gain.gain.setValueAtTime(params.overdrive ? 0.45 : 0.32, now)
       gain.gain.exponentialRampToValueAtTime(0.001, now + 0.22)
       osc.connect(gain)
-      gain.connect(this.masterGain)
+      gain.connect(this.inputBus)
       osc.start(now)
       osc.stop(now + 0.25)
     } else if (type === 'snare') {
@@ -325,7 +496,7 @@ class SoundEngineClass {
       gain.gain.exponentialRampToValueAtTime(0.001, now + 0.11)
       noise.connect(filter)
       filter.connect(gain)
-      gain.connect(this.masterGain)
+      gain.connect(this.inputBus)
       noise.start(now)
       noise.stop(now + 0.12)
     } else if (type === 'hat') {
@@ -339,7 +510,7 @@ class SoundEngineClass {
       gain.gain.exponentialRampToValueAtTime(0.001, now + 0.045)
       noise.connect(filter)
       filter.connect(gain)
-      gain.connect(this.masterGain)
+      gain.connect(this.inputBus)
       noise.start(now)
       noise.stop(now + 0.05)
     } else if (type === 'bass') {

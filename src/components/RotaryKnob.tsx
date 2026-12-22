@@ -5,6 +5,7 @@ interface RotaryKnobProps {
   label: string
   unit?: string
   value: number // 0..100
+  defaultValue?: number
   min?: number
   max?: number
   displayValue?: string
@@ -16,6 +17,7 @@ export function RotaryKnob({
   label,
   unit = '%',
   value,
+  defaultValue,
   min = 0,
   max = 100,
   displayValue,
@@ -45,7 +47,9 @@ export function RotaryKnob({
       if (!dragRef.current) return
       const deltaY = dragRef.current.startY - e.clientY
       const range = max - min
-      const next = Math.max(min, Math.min(max, dragRef.current.startValue + (deltaY / 140) * range))
+      // Shift+Drag gives fine precision (0.25x travel speed)
+      const sensitivity = e.shiftKey ? 520 : 140
+      const next = Math.max(min, Math.min(max, dragRef.current.startValue + (deltaY / sensitivity) * range))
       const rounded = Math.round(next)
       const detent = Math.round(((rounded - min) / range) * 20)
       if (detent !== dragRef.current.lastDetent) {
@@ -64,10 +68,17 @@ export function RotaryKnob({
     }
   }, [])
 
+  const handleDoubleClick = useCallback(() => {
+    if (typeof defaultValue === 'number') {
+      SoundEngine.playClick(1.3, 0.08)
+      onChange(defaultValue)
+    }
+  }, [defaultValue, onChange])
+
   const handleWheel = useCallback(
     (e: React.WheelEvent<HTMLDivElement>) => {
       e.preventDefault()
-      const step = e.deltaY < 0 ? 2 : -2
+      const step = (e.shiftKey ? 1 : 2) * (e.deltaY < 0 ? 1 : -1)
       const next = Math.max(min, Math.min(max, value + step))
       if (next !== value) {
         SoundEngine.playDetent((next - min) / (max - min))
@@ -79,14 +90,15 @@ export function RotaryKnob({
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLDivElement>) => {
+      const step = e.shiftKey ? 1 : 2
       if (e.key === 'ArrowUp' || e.key === 'ArrowRight') {
         e.preventDefault()
-        onChange(Math.min(max, value + 2))
-        SoundEngine.playDetent((value + 2 - min) / (max - min))
+        onChange(Math.min(max, value + step))
+        SoundEngine.playDetent((value + step - min) / (max - min))
       } else if (e.key === 'ArrowDown' || e.key === 'ArrowLeft') {
         e.preventDefault()
-        onChange(Math.max(min, value - 2))
-        SoundEngine.playDetent((value - 2 - min) / (max - min))
+        onChange(Math.max(min, value - step))
+        SoundEngine.playDetent((value - step - min) / (max - min))
       }
     },
     [max, min, onChange, value],
@@ -106,23 +118,23 @@ export function RotaryKnob({
         aria-valuemin={min}
         aria-valuemax={max}
         aria-valuenow={value}
+        title="Drag vertically · Shift+Drag for fine tuning · Double-click to reset"
         data-cursor="ROTATE"
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
+        onDoubleClick={handleDoubleClick}
         onWheel={handleWheel}
         onKeyDown={handleKeyDown}
         style={{ width: size, height: size, touchAction: 'none' }}
         className="group relative flex cursor-ns-resize items-center justify-center rounded-full focus:outline-none focus-visible:ring-1 focus-visible:ring-[var(--accent)]"
       >
-        {/* LED Arc Ring & Engraved Tick Marks */}
         <svg
           width={size}
           height={size}
           viewBox={`0 0 ${size} ${size}`}
           className="pointer-events-none absolute inset-0"
         >
-          {/* Outer tick marks */}
           {Array.from({ length: 13 }).map((_, idx) => {
             const deg = -135 + (idx / 12) * 270
             const rad = ((deg - 90) * Math.PI) / 180
@@ -145,7 +157,6 @@ export function RotaryKnob({
             )
           })}
 
-          {/* Track arc */}
           <circle
             cx={size / 2}
             cy={size / 2}
@@ -158,7 +169,6 @@ export function RotaryKnob({
             transform={`rotate(135 ${size / 2} ${size / 2})`}
           />
 
-          {/* Active phosphor LED arc */}
           <circle
             cx={size / 2}
             cy={size / 2}
@@ -174,7 +184,6 @@ export function RotaryKnob({
           />
         </svg>
 
-        {/* Knurled machined dial cap */}
         <div
           style={{
             width: size - 20,
@@ -183,7 +192,6 @@ export function RotaryKnob({
           }}
           className="relative flex items-start justify-center rounded-full border border-white/10 bg-[radial-gradient(circle_at_35%_25%,#323742_0%,#181b21_62%,#0f1115_100%)] shadow-[0_8px_16px_rgba(0,0,0,0.85),inset_0_2px_3px_rgba(255,255,255,0.14),inset_0_-3px_6px_rgba(0,0,0,0.8)] transition-shadow group-hover:shadow-[0_8px_18px_rgba(0,0,0,0.9),0_0_0_1px_rgba(var(--accent-rgb),0.25),inset_0_2px_3px_rgba(255,255,255,0.16)]"
         >
-          {/* Indicator notch */}
           <span
             className="mt-1.5 h-3 w-[3px] rounded-full bg-[var(--accent)]"
             style={{ boxShadow: '0 0 6px var(--accent-glow)' }}
@@ -191,7 +199,6 @@ export function RotaryKnob({
         </div>
       </div>
 
-      {/* Label + OLED Readout */}
       <div className="flex flex-col items-center gap-0.5">
         <span className="engraved-label text-[9px] text-[#8d95a3]">{label}</span>
         <span className="hw-well rounded px-1.5 py-0.5 font-mono text-[10px] font-medium tabular-nums text-[var(--accent)]">

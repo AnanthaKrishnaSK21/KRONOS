@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { motion } from 'motion/react'
 import Lenis from 'lenis'
-import { Volume2, VolumeX, Layers, Sparkles, RotateCcw } from 'lucide-react'
+import { Volume2, VolumeX, Layers, Sparkles, RotateCcw, Keyboard, Undo2, Download } from 'lucide-react'
 import { SoundEngine, type SynthParams } from './utils/SoundEngine'
 import { CornerScrews, ModuleHeader } from './components/HardwareChrome'
 import { SPRING_HEAVY, SPRING_MICRO } from './utils/springs'
@@ -10,10 +10,12 @@ import { HeroConsole } from './components/HeroConsole'
 import { RotaryKnob } from './components/RotaryKnob'
 import { ChannelFader } from './components/ChannelFader'
 import { ToggleSwitch } from './components/ToggleSwitch'
+import { SynthKeyboard } from './components/SynthKeyboard'
 import { StepSequencer, type SequencerGrid, type TrackKey } from './components/StepSequencer'
 import { DspModuleDock, type DspModule } from './components/DspModuleDock'
 import { PresetDeck, type PatchPreset } from './components/PresetDeck'
 import { OverdriveButton } from './components/OverdriveButton'
+import { ShortcutHUD } from './components/ShortcutHUD'
 
 type AccentKey = 'amber' | 'cyan' | 'volt'
 
@@ -83,10 +85,10 @@ const PRESETS: PatchPreset[] = [
 
 const INITIAL_MODULES: DspModule[] = [
   { id: 'bitcrush', code: 'FX-01', name: 'BITCRUSH', param: '12-BIT / 16KHZ', enabled: false },
-  { id: 'chorus', code: 'FX-02', name: 'CHORUS', param: 'STEREO 0.4HZ', enabled: true },
-  { id: 'delay', code: 'FX-03', name: 'TAPE DELAY', param: '1/8 DOT // 32%', enabled: true },
-  { id: 'filter', code: 'FX-04', name: 'LP FILTER', param: '24DB LADDER', enabled: true },
-  { id: 'limiter', code: 'FX-05', name: 'LIMITER', param: '-0.3 DB CEIL', enabled: true },
+  { id: 'chorus', code: 'FX-02', name: 'CHORUS', param: 'STEREO 0.45HZ', enabled: true },
+  { id: 'delay', code: 'FX-03', name: 'TAPE DELAY', param: '280MS // 34% FB', enabled: true },
+  { id: 'filter', code: 'FX-04', name: 'LP FILTER', param: 'LADDER LPF', enabled: true },
+  { id: 'limiter', code: 'FX-05', name: 'LIMITER', param: '-3.0 DB CEIL', enabled: true },
 ]
 
 const INITIAL_GRID: SequencerGrid = {
@@ -102,8 +104,10 @@ export function App() {
   const [blueprint, setBlueprint] = useState(false)
   const [analogDrift, setAnalogDrift] = useState(true)
   const [compactMode, setCompactMode] = useState(false)
+  const [showShortcuts, setShowShortcuts] = useState(false)
 
   const [params, setParams] = useState<SynthParams>(INITIAL_PARAMS)
+  const [history, setHistory] = useState<SynthParams[]>([])
   const [pitchBend, setPitchBend] = useState(50)
   const [bpm, setBpm] = useState(118)
   const [playing, setPlaying] = useState(false)
@@ -117,17 +121,21 @@ export function App() {
   const gridRef = useRef(grid)
   useEffect(() => {
     paramsRef.current = params
+    SoundEngine.syncParams(params)
   }, [params])
   useEffect(() => {
     gridRef.current = grid
   }, [grid])
 
-  // Accent theme attribute
+  // Sync live DSP signal chain whenever modules are reordered or bypassed
+  useEffect(() => {
+    SoundEngine.setDspChain(modules.map((m) => ({ id: m.id, enabled: m.enabled })))
+  }, [modules])
+
   useEffect(() => {
     document.documentElement.setAttribute('data-accent', accent)
   }, [accent])
 
-  // Blueprint X-Ray class toggle
   useEffect(() => {
     document.documentElement.classList.toggle('blueprint-mode', blueprint)
   }, [blueprint])
@@ -136,10 +144,7 @@ export function App() {
   useEffect(() => {
     const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches
     if (reduced) return
-    const lenis = new Lenis({
-      duration: 1.05,
-      smoothWheel: true,
-    })
+    const lenis = new Lenis({ duration: 1.05, smoothWheel: true })
     let raf = 0
     const onRaf = (time: number) => {
       lenis.raf(time)
@@ -171,6 +176,10 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [playing, bpm])
 
+  const pushHistory = useCallback((snapshot: SynthParams) => {
+    setHistory((prev) => [...prev.slice(-11), snapshot])
+  }, [])
+
   const updateParam = useCallback(<K extends keyof SynthParams>(key: K, value: SynthParams[K]) => {
     setParams((prev) => ({ ...prev, [key]: value }))
   }, [])
@@ -187,36 +196,114 @@ export function App() {
 
   const randomizePatch = useCallback(() => {
     SoundEngine.playClick(1.25, 0.1)
-    setParams((prev) => ({
-      ...prev,
-      cutoff: 20 + Math.floor(Math.random() * 75),
-      resonance: 10 + Math.floor(Math.random() * 82),
-      detune: 5 + Math.floor(Math.random() * 70),
-      drive: 10 + Math.floor(Math.random() * 70),
-      oscA: 40 + Math.floor(Math.random() * 58),
-      oscB: 15 + Math.floor(Math.random() * 75),
-      sub: 25 + Math.floor(Math.random() * 72),
-      noise: Math.floor(Math.random() * 40),
-      reverb: 15 + Math.floor(Math.random() * 75),
-    }))
+    setParams((prev) => {
+      pushHistory(prev)
+      return {
+        ...prev,
+        cutoff: 20 + Math.floor(Math.random() * 75),
+        resonance: 10 + Math.floor(Math.random() * 82),
+        detune: 5 + Math.floor(Math.random() * 70),
+        drive: 10 + Math.floor(Math.random() * 70),
+        oscA: 40 + Math.floor(Math.random() * 58),
+        oscB: 15 + Math.floor(Math.random() * 75),
+        sub: 25 + Math.floor(Math.random() * 72),
+        noise: Math.floor(Math.random() * 40),
+        reverb: 15 + Math.floor(Math.random() * 75),
+      }
+    })
     setStatusLog('PATCH MUTATED // NEW SEED')
+  }, [pushHistory])
+
+  const undoPatch = useCallback(() => {
+    setHistory((prev) => {
+      if (prev.length === 0) return prev
+      const last = prev[prev.length - 1]
+      setParams(last)
+      SoundEngine.playClick(0.88, 0.08)
+      setStatusLog('UNDO // PREVIOUS PATCH RESTORED')
+      return prev.slice(0, -1)
+    })
   }, [])
+
+  const exportPatch = useCallback(() => {
+    const payload = JSON.stringify(
+      {
+        unit: 'KRONOS-09',
+        version: '4.2',
+        bpm,
+        accent,
+        params: paramsRef.current,
+        dspChain: modules.map((m) => ({ id: m.id, enabled: m.enabled })),
+      },
+      null,
+      2,
+    )
+    if (navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(payload).catch(() => {})
+    }
+    SoundEngine.playClick(1.3, 0.09)
+    setStatusLog('PATCH JSON COPIED TO CLIPBOARD')
+  }, [accent, bpm, modules])
 
   const resetPatch = useCallback(() => {
     SoundEngine.playToggle(false)
-    setParams(INITIAL_PARAMS)
+    setParams((prev) => {
+      pushHistory(prev)
+      return INITIAL_PARAMS
+    })
     setBpm(118)
     setActivePreset(PRESETS[0].id)
     setStatusLog('INIT PATCH RESTORED')
+  }, [pushHistory])
+
+  const toggleMute = useCallback(() => {
+    setMuted((prev) => {
+      const next = !prev
+      SoundEngine.setMuted(next)
+      if (!next) SoundEngine.playToggle(true)
+      setStatusLog(next ? 'AUDIO OUTPUT MUTED' : 'AUDIO ENGINE ARMED')
+      return next
+    })
   }, [])
 
-  const toggleMute = () => {
-    const next = !muted
-    setMuted(next)
-    SoundEngine.setMuted(next)
-    if (!next) SoundEngine.playToggle(true)
-    setStatusLog(next ? 'AUDIO OUTPUT MUTED' : 'AUDIO ENGINE ARMED')
-  }
+  // Global console shortcuts (Space, C, M, X, R, ?)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return
+      const tag = (document.activeElement?.tagName || '').toLowerCase()
+      if (tag === 'input' || tag === 'textarea' || tag === 'select') return
+
+      if (e.key === ' ') {
+        e.preventDefault()
+        setPlaying((prev) => {
+          const next = !prev
+          SoundEngine.playToggle(next)
+          setStatusLog(next ? `SEQUENCER RUNNING // ${bpm} BPM` : 'SEQUENCER HALTED')
+          return next
+        })
+      } else if (e.key === '?') {
+        e.preventDefault()
+        SoundEngine.playClick(1.15, 0.07)
+        setShowShortcuts((v) => !v)
+      } else if (e.key.toLowerCase() === 'c') {
+        triggerChord()
+      } else if (e.key.toLowerCase() === 'm') {
+        toggleMute()
+      } else if (e.key.toLowerCase() === 'x' && !e.shiftKey) {
+        setBlueprint((v) => {
+          SoundEngine.playToggle(!v)
+          setStatusLog(!v ? 'X-RAY BLUEPRINT ACTIVE' : 'STANDARD CHASSIS VIEW')
+          return !v
+        })
+      } else if (e.key.toLowerCase() === 'r') {
+        randomizePatch()
+      } else if (e.key === 'Escape') {
+        setShowShortcuts(false)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [bpm, randomizePatch, toggleMute, triggerChord])
 
   const handleToggleStep = (track: TrackKey, step: number) => {
     setGrid((prev) => {
@@ -253,7 +340,10 @@ export function App() {
   const handleSelectPreset = (preset: PatchPreset) => {
     setActivePreset(preset.id)
     setBpm(preset.bpm)
-    setParams((prev) => ({ ...prev, ...preset.params }))
+    setParams((prev) => {
+      pushHistory(prev)
+      return { ...prev, ...preset.params }
+    })
     SoundEngine.playSynthNote(110, { ...paramsRef.current, ...preset.params }, 0.34)
     setStatusLog(`LOADED ${preset.slot} // ${preset.name.toUpperCase()}`)
   }
@@ -269,12 +359,31 @@ export function App() {
       <div className="noise-overlay" aria-hidden="true" />
       <div className="blueprint-grid" aria-hidden="true" />
       <CustomCursor />
+      <ShortcutHUD open={showShortcuts} onClose={() => setShowShortcuts(false)} />
+
+      {/* Subtle 19-inch studio mounting rack rails on wide desktops */}
+      <div aria-hidden="true" className="pointer-events-none fixed inset-y-0 left-3 z-10 hidden flex-col justify-between py-24 font-mono text-[8px] tracking-[0.18em] text-white/[0.14] xl:flex">
+        {['1U', '2U', '3U', '4U', '5U', '6U'].map((u) => (
+          <div key={u} className="flex flex-col items-center gap-1.5">
+            <span className="h-2 w-2 rounded-full border border-white/10 bg-black/70" />
+            <span>{u}</span>
+          </div>
+        ))}
+      </div>
+      <div aria-hidden="true" className="pointer-events-none fixed inset-y-0 right-3 z-10 hidden flex-col justify-between py-24 font-mono text-[8px] tracking-[0.18em] text-white/[0.14] xl:flex">
+        {['1U', '2U', '3U', '4U', '5U', '6U'].map((u) => (
+          <div key={u} className="flex flex-col items-center gap-1.5">
+            <span className="h-2 w-2 rounded-full border border-white/10 bg-black/70" />
+            <span>{u}</span>
+          </div>
+        ))}
+      </div>
 
       {/* Top Hardware Bezel Navigation */}
       <header className="sticky top-0 z-40 border-b border-white/[0.06] bg-[#0b0c0e]/88 backdrop-blur-md">
         <div className="mx-auto flex max-w-[1380px] flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6">
           <div className="flex items-center gap-3">
-            <span className={`led-dot ${playing || params.overdrive ? 'active animate-led-breathe' : 'active'}`} />
+            <span className="led-dot active animate-led-breathe" />
             <span className="font-display text-sm font-bold tracking-[0.06em] text-[#eef0f4]">
               KRONOS-09
             </span>
@@ -283,15 +392,13 @@ export function App() {
             </span>
           </div>
 
-          {/* Live Status Readout */}
           <div className="hw-well hidden items-center gap-2 rounded px-3 py-1 font-mono text-[10px] tracking-[0.14em] text-[#8d95a3] lg:flex">
             <span className="text-[var(--accent)]">●</span>
             <span>{statusLog}</span>
           </div>
 
-          {/* Bezel Controls: Phosphor Accent, Blueprint X-Ray, Sound Mute */}
           <div className="flex items-center gap-2">
-            {/* Accent Phosphor Segmented Switch (layoutId) */}
+            {/* Accent Phosphor Segmented Switch */}
             <div className="hw-well flex items-center rounded-md p-0.5">
               {ACCENTS.map((a) => {
                 const active = accent === a.key
@@ -323,7 +430,20 @@ export function App() {
               })}
             </div>
 
-            {/* X-Ray Blueprint Mode Toggle */}
+            <button
+              type="button"
+              aria-label="Keyboard shortcuts"
+              title="Keyboard shortcuts (?)"
+              onClick={() => {
+                SoundEngine.playClick(1.1, 0.07)
+                setShowShortcuts((v) => !v)
+              }}
+              className="hw-key flex items-center gap-1 rounded-md px-2 py-1.5 font-mono text-[9px] font-semibold tracking-[0.14em] text-[#cbd0da] uppercase"
+            >
+              <Keyboard className="h-3.5 w-3.5" />
+              <span className="hidden md:inline">?</span>
+            </button>
+
             <button
               type="button"
               onClick={() => {
@@ -339,7 +459,6 @@ export function App() {
               <span className="hidden sm:inline">X-RAY</span>
             </button>
 
-            {/* Sound Engine Mute Toggle */}
             <button
               type="button"
               aria-label={muted ? 'Unmute audio engine' : 'Mute audio engine'}
@@ -357,7 +476,7 @@ export function App() {
 
       {/* Main Modular Rack */}
       <main className="mx-auto max-w-[1380px] space-y-5 px-4 pt-6 sm:px-6 sm:pt-8">
-        {/* Hero Stage: Editorial Spec Left + Tactile 3D Magnetic Console Right */}
+        {/* Hero Stage */}
         <section className="grid grid-cols-1 items-center gap-6 lg:grid-cols-12 lg:gap-8">
           <motion.div
             initial={{ opacity: 0, y: 18 }}
@@ -379,13 +498,12 @@ export function App() {
             </h1>
 
             <p className="max-w-lg font-mono text-xs leading-relaxed tracking-[0.02em] text-[#8b93a2] sm:text-[13px]">
-              A dual-oscillator modular synth machined in obsidian aluminum. Drag the rotary
-              dials, ride the faders, patch the 16-step clock, or lift the hazard cover if you
-              want harmonic saturation.
+              A live modular synthesizer wired straight to the Web Audio graph. Drag the signal
+              chain to reroute effects, play keys A–L on your keyboard, or lift the hazard guard
+              for harmonic saturation.
             </p>
 
-            {/* Primary Hardware Push Buttons */}
-            <div className="flex flex-wrap items-center gap-3 pt-1">
+            <div className="flex flex-wrap items-center gap-2.5 pt-1">
               <button
                 type="button"
                 data-cursor="PING"
@@ -407,9 +525,30 @@ export function App() {
 
               <button
                 type="button"
+                data-cursor="UNDO"
+                disabled={history.length === 0}
+                onClick={undoPatch}
+                className="hw-key flex items-center gap-1.5 rounded-md px-3 py-3 font-mono text-[10px] tracking-[0.14em] text-[#a5adb9] uppercase disabled:opacity-35"
+              >
+                <Undo2 className="h-3.5 w-3.5" />
+                UNDO
+              </button>
+
+              <button
+                type="button"
+                data-cursor="SAVE"
+                onClick={exportPatch}
+                className="hw-key flex items-center gap-1.5 rounded-md px-3 py-3 font-mono text-[10px] tracking-[0.14em] text-[#a5adb9] uppercase"
+              >
+                <Download className="h-3.5 w-3.5" />
+                JSON
+              </button>
+
+              <button
+                type="button"
                 data-cursor="INIT"
                 onClick={resetPatch}
-                className="hw-key flex items-center gap-1.5 rounded-md px-3.5 py-3 font-mono text-[10px] tracking-[0.14em] text-[#8f97a6] uppercase"
+                className="hw-key flex items-center gap-1.5 rounded-md px-3 py-3 font-mono text-[10px] tracking-[0.14em] text-[#8f97a6] uppercase"
               >
                 <RotateCcw className="h-3.5 w-3.5" />
                 INIT
@@ -442,7 +581,6 @@ export function App() {
           transition={SPRING_HEAVY}
           className="grid grid-cols-1 gap-5 lg:grid-cols-12"
         >
-          {/* Rotary Knob Bank */}
           <div className="hw-plate relative rounded-xl p-5 sm:p-6 lg:col-span-5">
             <CornerScrews />
             <ModuleHeader
@@ -451,7 +589,7 @@ export function App() {
               active={true}
               right={
                 <span className="font-mono text-[9px] tracking-[0.14em] text-[#6d7584]">
-                  DRAG UP / DOWN
+                  SHIFT: FINE · DBL-CLK: RST
                 </span>
               }
             />
@@ -460,23 +598,27 @@ export function App() {
               <RotaryKnob
                 label="CUTOFF"
                 value={params.cutoff}
+                defaultValue={INITIAL_PARAMS.cutoff}
                 displayValue={`${Math.round(140 + Math.pow(params.cutoff / 100, 2.2) * 8200)}`}
                 onChange={(v) => updateParam('cutoff', v)}
               />
               <RotaryKnob
                 label="RESONANCE"
                 value={params.resonance}
+                defaultValue={INITIAL_PARAMS.resonance}
                 onChange={(v) => updateParam('resonance', v)}
               />
               <RotaryKnob
                 label="DETUNE"
                 value={params.detune}
+                defaultValue={INITIAL_PARAMS.detune}
                 displayValue={`${Math.round((params.detune / 100) * 28)}c`}
                 onChange={(v) => updateParam('detune', v)}
               />
               <RotaryKnob
                 label="DRIVE"
                 value={params.drive}
+                defaultValue={INITIAL_PARAMS.drive}
                 onChange={(v) => updateParam('drive', v)}
               />
             </div>
@@ -484,7 +626,6 @@ export function App() {
             <div className="mt-6 hw-vents h-2.5 w-full rounded-sm" />
           </div>
 
-          {/* Channel Fader Mixer Strip */}
           <div className="hw-plate relative rounded-xl p-5 sm:p-6 lg:col-span-4">
             <CornerScrews />
             <ModuleHeader
@@ -514,7 +655,6 @@ export function App() {
             </div>
           </div>
 
-          {/* Physical Toggle Switch Array */}
           <div className="hw-plate relative rounded-xl p-5 sm:p-6 lg:col-span-3">
             <CornerScrews />
             <ModuleHeader code="MOD-02C" title="SYSTEM BUS" active={analogDrift || blueprint} />
@@ -552,6 +692,19 @@ export function App() {
           </div>
         </motion.section>
 
+        {/* Playable Polyphonic Mini-Keyboard */}
+        <motion.div
+          initial={{ opacity: 0, y: 20 }}
+          whileInView={{ opacity: 1, y: 0 }}
+          viewport={{ once: true, amount: 0.15 }}
+          transition={SPRING_HEAVY}
+        >
+          <SynthKeyboard
+            params={params}
+            onNotePlay={(label) => setStatusLog(`NOTE // ${label}`)}
+          />
+        </motion.div>
+
         {/* 16-Step Sequencer */}
         <motion.div
           initial={{ opacity: 0, y: 20 }}
@@ -578,7 +731,7 @@ export function App() {
           />
         </motion.div>
 
-        {/* Reorderable DSP Signal Chain */}
+        {/* Reorderable LIVE DSP Signal Chain */}
         <motion.div
           initial={{ opacity: 0, y: 20 }}
           whileInView={{ opacity: 1, y: 0 }}
@@ -589,7 +742,7 @@ export function App() {
             modules={modules}
             onReorder={(next) => {
               setModules(next)
-              setStatusLog(`CHAIN: ${next.map((m) => m.name.slice(0, 3)).join(' > ')}`)
+              setStatusLog(`CHAIN: ${next.filter((m) => m.enabled).map((m) => m.name.slice(0, 3)).join(' > ')}`)
             }}
             onToggle={(id) => {
               setModules((prev) =>
@@ -624,7 +777,7 @@ export function App() {
         {/* Footer Chassis Plate */}
         <footer className="flex flex-wrap items-center justify-between gap-4 border-t border-white/[0.06] pt-5 font-mono text-[10px] tracking-[0.14em] text-[#5e6573] uppercase">
           <span>KRONOS-09 // MODULAR DSP CONSOLE</span>
-          <span>60FPS HARDWARE-ACCELERATED · WEB AUDIO API</span>
+          <span>PRESS ? FOR SHORTCUTS · LIVE WEB AUDIO DSP</span>
           <span className="tabular-nums">SERIAL: KR09-8841-A</span>
         </footer>
       </main>
