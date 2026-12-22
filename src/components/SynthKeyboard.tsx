@@ -23,43 +23,30 @@ interface RecordedNote {
   endMs: number
 }
 
-const NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'] as const
-
-const QWERTY_MAP: Record<number, string> = {
-  12: 'A',
-  13: 'W',
-  14: 'S',
-  15: 'E',
-  16: 'D',
-  17: 'F',
-  18: 'T',
-  19: 'G',
-  20: 'Y',
-  21: 'H',
-  22: 'U',
-  23: 'J',
-  24: 'K',
-  25: 'O',
-  26: 'L',
-}
-
-// 3 full octaves + top C (37 keys total)
-const KEYS: KeyDef[] = Array.from({ length: 37 }, (_, semi) => {
-  const note = NOTE_NAMES[semi % 12]
-  return {
-    note,
-    semi,
-    keyHint: QWERTY_MAP[semi] ?? '',
-    sharp: note.includes('#'),
-  }
-})
+const KEYS: KeyDef[] = [
+  { note: 'C', semi: 0, keyHint: 'A' },
+  { note: 'C#', semi: 1, keyHint: 'W', sharp: true },
+  { note: 'D', semi: 2, keyHint: 'S' },
+  { note: 'D#', semi: 3, keyHint: 'E', sharp: true },
+  { note: 'E', semi: 4, keyHint: 'D' },
+  { note: 'F', semi: 5, keyHint: 'F' },
+  { note: 'F#', semi: 6, keyHint: 'T', sharp: true },
+  { note: 'G', semi: 7, keyHint: 'G' },
+  { note: 'G#', semi: 8, keyHint: 'Y', sharp: true },
+  { note: 'A', semi: 9, keyHint: 'H' },
+  { note: 'A#', semi: 10, keyHint: 'U', sharp: true },
+  { note: 'B', semi: 11, keyHint: 'J' },
+  { note: 'C', semi: 12, keyHint: 'K' },
+  { note: 'C#', semi: 13, keyHint: 'O', sharp: true },
+  { note: 'D', semi: 14, keyHint: 'L' },
+]
 
 function midiToFreq(midi: number): number {
   return 440 * Math.pow(2, (midi - 69) / 12)
 }
 
 export function SynthKeyboard({ params, onNotePlay }: SynthKeyboardProps) {
-  const [octave, setOctave] = useState(2)
+  const [octave, setOctave] = useState(3)
   const [liveSemis, setLiveSemis] = useState<number[]>([])
   const [loopSemis, setLoopSemis] = useState<number[]>([])
 
@@ -102,7 +89,7 @@ export function SynthKeyboard({ params, onNotePlay }: SynthKeyboardProps) {
       const oct = octaveRef.current
       const midi = (oct + 1) * 12 + key.semi
       const freq = midiToFreq(midi)
-      const displayOct = oct + Math.floor(key.semi / 12)
+      const displayOct = oct + (key.semi >= 12 ? 1 : 0)
       const label = `${key.note}${displayOct} // ${Math.round(freq)}HZ`
       const voiceId = `live-${source}-${semi}`
 
@@ -277,12 +264,12 @@ export function SynthKeyboard({ params, onNotePlay }: SynthKeyboardProps) {
 
       const lower = e.key.toLowerCase()
       if (lower === 'z') {
-        setOctave((o) => Math.max(1, o - 1))
+        setOctave((o) => Math.max(0, o - 1))
         SoundEngine.playDetent(0.25)
         return
       }
       if (lower === 'x' && e.shiftKey) {
-        setOctave((o) => Math.min(5, o + 1))
+        setOctave((o) => Math.min(8, o + 1))
         SoundEngine.playDetent(0.75)
         return
       }
@@ -433,7 +420,7 @@ export function SynthKeyboard({ params, onNotePlay }: SynthKeyboardProps) {
                 aria-label="Octave down"
                 onClick={() => {
                   SoundEngine.playDetent(0.3)
-                  setOctave((o) => Math.max(1, o - 1))
+                  setOctave((o) => Math.max(0, o - 1))
                 }}
                 className="px-1 text-[#9aa2b0] hover:text-white"
               >
@@ -447,7 +434,7 @@ export function SynthKeyboard({ params, onNotePlay }: SynthKeyboardProps) {
                 aria-label="Octave up"
                 onClick={() => {
                   SoundEngine.playDetent(0.7)
-                  setOctave((o) => Math.min(5, o + 1))
+                  setOctave((o) => Math.min(8, o + 1))
                 }}
                 className="px-1 text-[#9aa2b0] hover:text-white"
               >
@@ -497,20 +484,18 @@ export function SynthKeyboard({ params, onNotePlay }: SynthKeyboardProps) {
         </span>
       </div>
 
-      {/* Hold-and-Slide Tactile Keybed (3 Full Octaves / 37 Keys) */}
+      {/* Hold-and-Slide Tactile Keybed */}
       <div className="hw-well overflow-x-auto rounded-lg p-2.5">
         <div
           onPointerDown={handleKeybedPointerDown}
           onPointerMove={handleKeybedPointerMove}
           style={{ touchAction: 'none' }}
-          className="flex min-w-[1160px] gap-1"
+          className="flex min-w-[540px] gap-1.5"
         >
           {KEYS.map((k) => {
             const isLive = liveSemis.includes(k.semi)
             const isLoop = loopSemis.includes(k.semi)
             const isActive = isLive || isLoop
-            const isOctaveRoot = k.semi % 12 === 0
-            const displayLabel = isOctaveRoot ? `${k.note}${octave + Math.floor(k.semi / 12)}` : k.note
             return (
               <div
                 key={k.semi}
@@ -519,18 +504,18 @@ export function SynthKeyboard({ params, onNotePlay }: SynthKeyboardProps) {
                 data-key-semi={k.semi}
                 data-cursor="SLIDE"
                 data-pressed={isActive}
-                className={`relative flex flex-1 cursor-pointer flex-col items-center justify-between rounded-[5px] border px-0.5 py-2.5 transition-all select-none ${
+                className={`relative flex flex-1 cursor-pointer flex-col items-center justify-between rounded-[5px] border px-1 py-2.5 transition-all select-none ${
                   k.sharp
                     ? `h-20 border-white/[0.08] bg-gradient-to-b from-[#171a20] to-[#0b0d10] shadow-[0_4px_0_#040507] ${
                         isActive ? 'translate-y-[2px] border-[var(--accent)] brightness-125' : ''
                       }`
                     : `h-28 border-white/[0.14] bg-gradient-to-b from-[#2c313c] to-[#1a1e25] shadow-[0_5px_0_#08090c] ${
                         isActive ? 'translate-y-[2px] border-[var(--accent)] brightness-110' : ''
-                      } ${isOctaveRoot ? 'border-white/[0.26]' : ''}`
+                      }`
                 }`}
               >
                 <span
-                  className={`h-1 w-3.5 rounded-full ${
+                  className={`h-1 w-4 rounded-full ${
                     isLive
                       ? 'bg-[var(--accent)] shadow-[0_0_8px_var(--accent-glow)]'
                       : isLoop
@@ -539,18 +524,12 @@ export function SynthKeyboard({ params, onNotePlay }: SynthKeyboardProps) {
                   }`}
                 />
                 <div className="pointer-events-none flex flex-col items-center gap-0.5">
-                  <span
-                    className={`font-mono text-[9px] font-semibold ${
-                      isOctaveRoot ? 'text-[var(--accent)]' : 'text-[#eef0f4]'
-                    }`}
-                  >
-                    {displayLabel}
+                  <span className="font-mono text-[10px] font-semibold text-[#eef0f4]">
+                    {k.note}
                   </span>
-                  {k.keyHint ? (
-                    <span className="font-mono text-[7px] tracking-[0.1em] text-[#7c8494]">
-                      {k.keyHint}
-                    </span>
-                  ) : null}
+                  <span className="font-mono text-[8px] tracking-[0.12em] text-[#7c8494]">
+                    {k.keyHint}
+                  </span>
                 </div>
               </div>
             )
@@ -559,8 +538,8 @@ export function SynthKeyboard({ params, onNotePlay }: SynthKeyboardProps) {
       </div>
 
       <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 font-mono text-[9px] tracking-[0.12em] text-[#6d7584] uppercase">
-        <span>{whites.length} NATURAL · {KEYS.length - whites.length} SHARP · 3 OCTAVES (C{octave}–C{octave + 3})</span>
-        <span>QWERTY A–L MAPS TO C{octave + 1}–D{octave + 2} · Z / SHIFT+X SHIFTS OCTAVE</span>
+        <span>{whites.length} NATURAL · 6 SHARP KEYS · HOLD & SLIDE TO GLISSANDO</span>
+        <span>PRESS Z / SHIFT+X TO SHIFT OCTAVE</span>
       </div>
     </section>
   )
